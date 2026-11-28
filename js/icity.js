@@ -510,6 +510,23 @@
     return picked.reverse()
   }
 
+  // 判断线下见面是否还在进行：没有 endedAt 的记录就是还没结束的见面
+  async function getICityOfflineState(base, sinceTs) {
+    try {
+      const chat = await db.chats.where('[ownerUid+charId]').equals([base.ownerUid, base.friendId]).first()
+      if (!chat) return null
+      const rows = (await db.offlineChats.where('charId').equals(base.friendId).toArray())
+        .filter(m => Number(m.ownerUid) === Number(base.ownerUid) && Number(m.chatId) === Number(chat.id) && m.mode !== 'script')
+      if (!rows.length) return null
+      if (rows.some(m => !m.endedAt)) return { ongoing: true }
+      const lastEnd = Math.max(0, ...rows.map(m => Number(m.endedAt) || 0))
+      if (lastEnd && lastEnd > (sinceTs || 0)) return { ongoing: false, endedAt: lastEnd }
+    } catch (e) {
+      console.warn('[icity] 读取线下见面状态失败：', e)
+    }
+    return null
+  }
+
   // 线上聊天 + 线下见面，合并成一条时间线
   async function loadICityChatSince(base, sinceTs, limit, charBudget) {
     const items = []
@@ -557,7 +574,9 @@
         }
       })
       .filter(x => x.text)
-    return pickICityRecent(list, limit, charBudget)
+    const picked = pickICityRecent(list, limit, charBudget)
+    picked.offlineState = await getICityOfflineState(base, sinceTs)
+    return picked
   }
 
   // 写日记：读取该角色上一篇日记之后的聊天
@@ -570,7 +589,7 @@
     const previousDiary = previousRolePost
       ? resolveICityPromptPlaceholders(previousRolePost.text, base).trim().slice(0, 600)
       : ''
-    return { ...base, recent, previousDiary }
+    return { ...base, recent, previousDiary, offlineState: recent.offlineState || null }
   }
 
   function isICityNoteFromFriend(note, friendId, friendName) {
@@ -664,12 +683,17 @@ ${ctx.loreText ? `\n这是和你相关的背景设定（世界书），请把它
 · 像平时说话那样写，不用文绉绉的。可以用口头禅、语气词、省略号、感叹号。可以自言自语，也可以想到一件事就写一件事，顺序乱一点没关系。
 · 不要写得像作文，不用讲究开头结尾和结构。就是随手记，记今天的心情和发生的小事。
 · 多写具体的感受，少原样记叙发生了什么。比如：今天吃了什么、出门看到了什么、和谁说了什么话这些事件类概括写，占10%，自己之后回看明白在说什么即可。由此心里想到什么要多写。不要只写空泛的感受。应当有独特性和实效性，可以令人明确感知到个人特质和具体某天的所思所想，在回看时能够通过感受回到那一天为符合要求。
-· 字数 500 到 3000 字之间。想多写就多写，想少写就少写，不用硬凑字数。
+· 字数 1000 到 3000 字之间。想多写就多写，想少写就少写，不用硬凑字数。
 ${icityProseRule('diary')}· 不要在日记里写日期、星期、标题、或者「第几天」这种字。时间由系统单独记，你只写日记内容就行。
 · 不要输出任何双花括号包裹的模板占位符。
 · 直接输出日记正文，纯文本。不要标题，不要代码块，不要在日记前后加任何说明或总结。`
 
     const parts = [`请以「${ctx.friendName}」的身份，写下今天的这篇日记。`]
+    if (ctx.offlineState && ctx.offlineState.ongoing) {
+      parts.push(`【当前状态】你和${ctx.userName}的线下见面还没有结束，写这篇日记的此刻你们仍然在一起、没有分开。不要写已经分别、返程、回到异地或回到自己的城市；可以写还在一起的当下心情，或对即将分开的预感。`)
+    } else if (ctx.offlineState && ctx.offlineState.endedAt) {
+      parts.push(`【当前状态】你和${ctx.userName}的线下见面已于${icityDayLabel(ctx.offlineState.endedAt)} ${icityTimeLabel(ctx.offlineState.endedAt)}结束。结束之前你们一直在一起；结束之后的情况以聊天记录为准。`)
+    }
     if (ctx.previousDiary) {
       parts.push(`【你上一篇日记】（只用来保持前后连贯，不要重复里面写过的内容）：\n${ctx.previousDiary}`)
     }
