@@ -21189,6 +21189,7 @@ function stopCallIdleWatch() {
 
 function checkCallIdle() {
   if (_callState !== 'connected' || !_callLastActivity) return
+  if (_callSleepOn) return
   if (_callAISending) return
   if (Date.now() - _callLastActivity < CALL_IDLE_LIMIT_MS) return
   stopCallIdleWatch()
@@ -21766,6 +21767,19 @@ console.error('通话连接失败', e)
 function bindCallEvents(page, type) {
   page.addEventListener('pointerdown', retryPendingCallAudioPlayback)
   page.querySelector('#btn-call-hangup').addEventListener('click', () => endCall())
+  if (type !== 'video') {
+    const hangBtn = page.querySelector('#btn-call-hangup')
+    if (hangBtn && !page.querySelector('#btn-call-sleep')) {
+      const sleepBtn = document.createElement('button')
+      sleepBtn.type = 'button'
+      sleepBtn.id = 'btn-call-sleep'
+      sleepBtn.className = 'call-ctrl-btn call-sleep'
+      sleepBtn.innerHTML = '<i class="fa-solid fa-moon"></i><span>陪睡</span>'
+      if (_callSleepOn) sleepBtn.classList.add('active')
+      sleepBtn.addEventListener('click', e => { e.stopPropagation(); openCallSleepPanel(page) })
+      hangBtn.parentNode.insertBefore(sleepBtn, hangBtn)
+    }
+  }
   page.querySelector('#btn-call-minimize')?.addEventListener('click', () => minimizeCall())
   // 点通话页任意位置（包括点输入框）都先解锁一次音频，这样回车发送后也能自动朗读
   page.addEventListener('touchend', unlockCallAudioPlayback, { passive: true })
@@ -22071,8 +22085,188 @@ function extractCallJson(raw) {
 
 function updateCallStatus(page, text) {
   const el = page.querySelector('#call-status')
-  if (el) el.textContent = text
+  if (el) el.textContent = _callSleepOn ? `${text} · 呼吸声陪着你，睡吧` : text
 }
+
+// ===== 陪睡：呼吸声 =====
+let _callSleepOn = false
+let _callSleepAudio = null
+let _callSleepUrl = null
+let _callSleepTimer = null
+let _callSleepSelId = null
+let _callSleepSelMin = 60
+const CALL_SLEEP_TIMERS = [[30, '30 分钟'], [60, '1 小时'], [120, '2 小时'], [0, '不关']]
+
+let _callSleepDb = null
+function getCallSleepDb() {
+  if (!_callSleepDb) {
+    _callSleepDb = new Dexie('WanWanSleepAudio')
+    _callSleepDb.version(1).stores({ sounds: '++id, createdAt' })
+  }
+  return _callSleepDb
+}
+
+function getCallSleepAudioEl() {
+  if (!_callSleepAudio) {
+    _callSleepAudio = new Audio()
+    _callSleepAudio.preload = 'auto'
+  }
+  return _callSleepAudio
+}
+
+function stopCallSleepAudio() {
+  if (_callSleepTimer) { clearTimeout(_callSleepTimer); _callSleepTimer = null }
+  if (_callSleepAudio) {
+    try { _callSleepAudio.pause() } catch (_) {}
+    _callSleepAudio.loop = false
+    _callSleepAudio.removeAttribute('src')
+    try { _callSleepAudio.load() } catch (_) {}
+  }
+  if (_callSleepUrl) { URL.revokeObjectURL(_callSleepUrl); _callSleepUrl = null }
+  _callSleepOn = false
+  const page = document.getElementById('call-page')
+  if (page) page.classList.remove('call-sleeping')
+  document.getElementById('btn-call-sleep')?.classList.remove('active')
+}
+
+async function startCallSleepAudio(page, soundId, minutes) {
+  const rec = await getCallSleepDb().sounds.get(soundId)
+  if (!rec || !rec.blob) { window.toast?.('这个声音找不到了，请重新添加'); return false }
+  if (_callSleepUrl) URL.revokeObjectURL(_callSleepUrl)
+  _callSleepUrl = URL.createObjectURL(rec.blob)
+  const a = getCallSleepAudioEl()
+  a.src = _callSleepUrl
+  a.loop = true
+  try {
+    await a.play()
+  } catch (e) {
+    window.toast?.('播放失败，再点一次试试')
+    stopCallSleepAudio()
+    return false
+  }
+  _callSleepOn = true
+  page.classList.add('call-sleeping')
+  document.getElementById('btn-call-sleep')?.classList.add('active')
+  if (_callSleepTimer) clearTimeout(_callSleepTimer)
+  if (minutes > 0) {
+    _callSleepTimer = setTimeout(() => {
+      stopCallSleepAudio()
+      window.toast?.('呼吸声停了，晚安')
+    }, minutes * 60 * 1000)
+  }
+  try { await db.config.put({ key: 'callSleepPrefs', value: { id: soundId, min: minutes } }) } catch (_) {}
+  return true
+}
+
+function callSleepEsc(s) {
+  const f = h().wcEscHtml
+  return f ? f(String(s ?? '')) : String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
+}
+
+async function openCallSleepPanel(page) {
+  if (page.querySelector('#call-sleep-mask')) return
+  try {
+    const p = (await db.config.get('callSleepPrefs'))?.value
+    if (p) { _callSleepSelId = p.id; _callSleepSelMin = p.min }
+  } catch (_) {}
+
+  const mask = document.createElement('div')
+  mask.id = 'call-sleep-mask'
+  mask.className = 'call-sleep-mask'
+  mask.innerHTML = `
+    <div class="call-sleep-panel" id="call-sleep-panel">
+      <div class="call-sleep-title">陪你睡</div>
+      <div class="call-sleep-sub">不用再说话了，呼吸声会一直陪着你</div>
+      <div class="call-sleep-list" id="call-sleep-list"></div>
+      <button class="call-sleep-add" id="call-sleep-add" type="button"><i class="fa-solid fa-plus"></i> 添加声音</button>
+      <input type="file" id="call-sleep-file" accept="audio/*,.mp3,.m4a,.aac,.wav" multiple hidden>
+      <div class="call-sleep-label">多久后停下</div>
+      <div class="call-sleep-chips" id="call-sleep-chips"></div>
+      <button class="call-sleep-go" id="call-sleep-go" type="button"></button>
+    </div>`
+  page.appendChild(mask)
+
+  const listEl = mask.querySelector('#call-sleep-list')
+  const chipsEl = mask.querySelector('#call-sleep-chips')
+  const goBtn = mask.querySelector('#call-sleep-go')
+  const fileInput = mask.querySelector('#call-sleep-file')
+  const close = () => mask.remove()
+
+  async function render() {
+    let rows = []
+    try { rows = await getCallSleepDb().sounds.orderBy('createdAt').reverse().toArray() } catch (_) {}
+    if (!rows.some(r => r.id === _callSleepSelId)) _callSleepSelId = rows[0]?.id ?? null
+    listEl.innerHTML = rows.length ? rows.map(r => `
+      <div class="call-sleep-item ${r.id === _callSleepSelId ? 'on' : ''}" data-id="${r.id}">
+        <span class="call-sleep-name">${callSleepEsc(r.name)}</span>
+        <span class="call-sleep-size">${(r.size / 1048576).toFixed(1)} MB</span>
+        <button class="call-sleep-del" data-del="${r.id}" type="button"><i class="fa-solid fa-xmark"></i></button>
+      </div>`).join('')
+      : '<div class="call-sleep-empty">还没有声音，点下面「添加声音」，从「文件」里选你的呼吸音 mp3</div>'
+    chipsEl.innerHTML = CALL_SLEEP_TIMERS.map(([m, t]) =>
+      `<button type="button" class="call-sleep-chip ${m === _callSleepSelMin ? 'on' : ''}" data-min="${m}">${t}</button>`).join('')
+    goBtn.textContent = _callSleepOn ? '停止陪睡' : '开始陪睡'
+    goBtn.classList.toggle('is-stop', _callSleepOn)
+  }
+
+  mask.addEventListener('click', e => { if (e.target === mask) close() })
+  listEl.addEventListener('click', async e => {
+    const del = e.target.closest('[data-del]')
+    if (del) {
+      e.stopPropagation()
+      if (!confirm('删除这个声音？')) return
+      const id = Number(del.dataset.del)
+      if (_callSleepOn && id === _callSleepSelId) stopCallSleepAudio()
+      try { await getCallSleepDb().sounds.delete(id) } catch (_) {}
+      render()
+      return
+    }
+    const item = e.target.closest('.call-sleep-item')
+    if (item) { _callSleepSelId = Number(item.dataset.id); render() }
+  })
+  chipsEl.addEventListener('click', e => {
+    const c = e.target.closest('[data-min]')
+    if (c) { _callSleepSelMin = Number(c.dataset.min); render() }
+  })
+  mask.querySelector('#call-sleep-add').addEventListener('click', () => fileInput.click())
+  fileInput.addEventListener('change', async () => {
+    const files = Array.from(fileInput.files || [])
+    fileInput.value = ''
+    for (const f of files) {
+      if (!(f.type || '').startsWith('audio') && !/\.(mp3|m4a|aac|wav|ogg)$/i.test(f.name)) {
+        window.toast?.('这不是音频文件')
+        continue
+      }
+      try {
+        const id = await getCallSleepDb().sounds.add({
+          name: f.name.replace(/\.[^.]+$/, ''), blob: f, size: f.size, type: f.type, createdAt: Date.now()
+        })
+        _callSleepSelId = id
+      } catch (e) {
+        window.toast?.('保存失败，手机空间可能不够')
+      }
+    }
+    render()
+  })
+  goBtn.addEventListener('click', async () => {
+    if (_callSleepOn) { stopCallSleepAudio(); render(); return }
+    if (!_callSleepSelId) { window.toast?.('先添加并选一个声音'); return }
+    // iPhone 要求在点击当下就开始播放，所以先用空白音频“抢占”，再换成真正的呼吸声
+    try {
+      const a = getCallSleepAudioEl()
+      a.loop = false
+      a.src = CALL_SILENT_WAV
+      a.play().catch(() => {})
+    } catch (_) {}
+    const ok = await startCallSleepAudio(page, _callSleepSelId, _callSleepSelMin)
+    if (ok) close()
+  })
+  render()
+}
+
+document.addEventListener('callStateChange', e => {
+  if (e.detail && e.detail.state === 'idle') stopCallSleepAudio()
+})
 
 function updateCallScene(page, sceneText) {
   const container = page.querySelector('#call-messages')
