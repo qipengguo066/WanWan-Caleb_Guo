@@ -8199,6 +8199,30 @@ function formatWechatInteractionGap(milliseconds) {
   return parts.join('') || '0分钟'
 }
 
+// 如果两次线上互动之间夹着一场已结束的线下见面，就把见面信息挂上去，并把间隔改成从见面结束算起
+async function attachWechatMeetingToGap(gapContext, ownerUid, chatId, charId) {
+  if (!gapContext || typeof window.getLastMeetingInfo !== 'function') return gapContext
+  try {
+    const m = await window.getLastMeetingInfo(ownerUid, chatId, charId)
+    if (m && !m.ongoing && m.endedAt > gapContext.previousTime && m.endedAt <= gapContext.currentTime) {
+      return { ...gapContext, meeting: m, gapMs: Math.max(0, gapContext.currentTime - m.endedAt) }
+    }
+  } catch (_) {}
+  return gapContext
+}
+
+// 如果这段"互动间隔"里夹着一场已结束的线下见面，就把见面信息挂上去，并把间隔改成从见面结束算起
+async function attachWechatMeetingToGap(gapContext, ownerUid, chatId, charId) {
+  if (!gapContext || typeof window.getLastMeetingInfo !== 'function') return gapContext
+  try {
+    const m = await window.getLastMeetingInfo(ownerUid, chatId, charId)
+    if (m && !m.ongoing && m.endedAt > gapContext.previousTime && m.endedAt <= gapContext.currentTime) {
+      return { ...gapContext, meeting: m, gapMs: Math.max(0, gapContext.currentTime - m.endedAt) }
+    }
+  } catch (_) {}
+  return gapContext
+}
+
 function roughWechatMeetingAgo(ms) {
   const min = Math.floor(Math.max(0, ms) / 60000)
   if (min < 10) return '刚刚结束'
@@ -8261,7 +8285,9 @@ async function generateAIReply(chatId, charId, options = {}) {
   const system = await buildChatSystem(char, loreSegments, charName, userName, userNick, stickerNames, tzConfig, timeSettings, thoughtTemplate, memoryCtx, bilingualSettings, imageGenEnabled, options.replyRequirement, idleContext, chatId)
   const avatarCtx = await buildWechatAvatarContext(charId)
   const nowTimestamp = Date.now()
-  const gapContext = calculateWechatReplyGap(context.gapTimeline || context.timeline, options, nowTimestamp)
+  const gapContext = await attachWechatMeetingToGap(
+    calculateWechatReplyGap(context.gapTimeline || context.timeline, options, nowTimestamp),
+    _wechatUid, chatId, charId)
   const timeNotice = buildWechatTransientTimeNotice(gapContext, nowTimestamp, tzConfig)
   const baseMessages = avatarCtx ? [avatarCtx.imageMessage].concat(history) : history
   const baseFallbackMessages = avatarCtx
