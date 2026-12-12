@@ -3738,6 +3738,28 @@ window.runTrackedChatCompletion = async function(cfg, body, apiType) {
 
 // ===== 向单个API端点发请求 =====
 // opts 可额外提供 tools、toolExecutor、toolObserver、maxToolCalls、toolSession。
+// ===== 清掉模型泄漏的思考链 =====
+// 某些模型会把推理过程直接写进回复（<think>…</think> 等）。所有 AI 调用都经过 fetchAI，
+// 统一在这里清掉，各个功能（微信、电话、想见你、日记、查手机、同人文站……）都不用再各自处理。
+// 回复里没有这类标签时原文一个字都不动。
+var AI_THINK_TAGS = 'thinking|think|thought|thoughts|reasoning|reflection|analysis|scratchpad|inner_thoughts|思考|思考过程|推理|草稿'
+function stripAIThinkingLeak(text) {
+  if (typeof text !== 'string' || !text) return text
+  var anyTag = new RegExp('[＜<]\\s*\\/?\\s*(' + AI_THINK_TAGS + ')(?:\\s[^>＞]*)?\\s*[＞>]', 'i')
+  if (!anyTag.test(text)) return text
+  // 0. 全角括号、带空格的写法统一成 <think>
+  var t = text.replace(new RegExp('[＜<]\\s*(\\/?)\\s*(' + AI_THINK_TAGS + ')\\s*[＞>]', 'gi'), '<$1$2>')
+  // 1. 成对标签：整块删除
+  t = t.replace(new RegExp('<(' + AI_THINK_TAGS + ')(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1\\s*>', 'gi'), '')
+  // 2. 只有结束标签（开头的思考没写开始标签）：丢掉结束标签之前的所有内容
+  var close = new RegExp('<\\/(' + AI_THINK_TAGS + ')\\s*>', 'i').exec(t)
+  if (close) t = t.slice(close.index + close[0].length)
+  // 3. 只有开始标签（思考被截断）：从开始标签起丢到末尾，宁可空也不让草稿漏出去
+  var open = new RegExp('<(' + AI_THINK_TAGS + ')(?:\\s[^>]*)?>', 'i').exec(t)
+  if (open) t = t.slice(0, open.index)
+  return t.trim()
+}
+
 async function fetchAI(cfg, messages, opts) {
   opts = opts || {}
   if (!cfg.url || !cfg.key) throw new Error('API未配置')
@@ -3802,7 +3824,7 @@ async function fetchAI(cfg, messages, opts) {
           })
         })
       : []
-    if (!requestedCalls.length || !toolsEnabled) return readAIResponseText(json)
+    if (!requestedCalls.length || !toolsEnabled) return stripAIThinkingLeak(readAIResponseText(json))
 
     var assistantToolMessage = {
       role: 'assistant',
