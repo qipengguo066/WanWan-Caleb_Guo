@@ -6223,7 +6223,9 @@ function startPrivateAIReply(chatId, charId, options = {}) {
         thought = null
       }
       await updateCharacterStatusFromAI(chatId, charId, status)
-      await applyCharScheduleFromReply(chatId, charId, _aiResult)
+      try {
+        if (_aiResult && _aiResult.userSchedule && window.ScheduleCtx && window.ScheduleCtx.applyUpdates) await window.ScheduleCtx.applyUpdates(_aiResult.userSchedule)
+      } catch (e) { console.warn('[wechat] 登记用户日程失败', e) }
       await applyShopApprovalFromReply(chatId, _aiResult)
       _activeReplyFailCount.delete(chatId)
       // 套话句式润色（文风守卫）：特殊消息行 [xx的语音：…] 等原样保留，只改命中的普通文字行，失败就用原文
@@ -6743,7 +6745,9 @@ function normalizeWechatAIFields(parsed) {
   if (parsed.approval && typeof parsed.approval === 'object' && !Array.isArray(parsed.approval)) {
     approval = { title: String(parsed.approval.title || ''), decision: String(parsed.approval.decision || '') }
   }
-  return { thought, status, reply, event, eventDone, approval }
+  let userSchedule = null
+  if (parsed.user_schedule && typeof parsed.user_schedule === 'object' && !Array.isArray(parsed.user_schedule)) userSchedule = parsed.user_schedule
+  return { thought, status, reply, event, eventDone, approval, userSchedule }
 }
 
 // 组装报错诊断信息（结合 fetchAI 记录的最近一次响应元数据）
@@ -8599,6 +8603,7 @@ ${thoughtLine}
 - "reply"：实际发给${userName}的内容，多条消息之间用 \\n 隔开。**必须至少包含一条可见聊天消息，不得只写状态更新格式。**
 - "event"（可选，没有就不要写这个字段）：当${charName}在这一轮消息里说出了一件会占用他一段时间、之后才能回消息的具体安排（上班、执飞、开会、出差、上课、出门办事等），填 {"title":"事件名，10字内","start_in_minutes":从现在起多少分钟后开始（马上开始填0）,"duration_minutes":预计持续多少分钟}。时长按事情的实际情况合理估算（比如执飞按航程），只填数字，不要写“明天”“待会儿”这类相对时间的文字。
 - "event_done"（可选）：当${charName}在这一轮消息里表示自己忙完了、落地了、下班了，填 true。
+- "user_schedule"（可选，没有就不要写这个字段）：当${userName}在这一轮消息里说到自己课表、日程上的变化，或者明确让你记一件事、到时候提醒${userName}——比如某节课要做准备（pre、交作业、带东西）、停课、取消、改时间，或者某天要去办的事——就把它记下来：{"notes":[{"days_from_today":整数,"course":"课程名关键词，不确定就留空","text":"批注，15字内","cancelled":true或false}],"reminders":[{"days_from_today":整数,"time":"HH:MM，可选","text":"提醒内容，15字内"}],"done":["已经做完或不用做的提醒里的关键词"]}，用到哪一类就写哪一类。days_from_today 对照（序号=从今天起第几天）：${window.ScheduleCtx && window.ScheduleCtx.dateMapLine ? window.ScheduleCtx.dateMapLine() : ''}。只记${userName}明确说了的事，不要自己猜；写了这个字段，reply 里要自然地回应一句（比如“记下啦，周三我提醒你”），不要只写字段。${userName}说“做完了”“不用提醒了”，就把对应关键词写进 done。
 - "approval"（可选）：当聊天记录里有状态为“待审批”的「购物审批」申请，并且你在这一轮回复里已经做出最终决定时，填 {"title":"商品名","decision":"approve 或 reject"}。如果你还想追问、讨价还价、没有最终决定，就不要写这个字段。决定要符合你的人设、你和${userName}的关系，以及价格和理由是否合理；批准或拒绝都要在回复里自然地说出你的理由，不要只写一个字。
 
 ✅ 正确：{"chain":"用户语气冲，可能累了…先稳住。","thought":"他今天心情不好，我得小心点…","status":"正在聊天","reply":"怎么了？\\n发生什么事了吗"}
