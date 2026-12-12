@@ -400,7 +400,7 @@ function openSchedulePage() {
   var html =
     '<div class="setting-section"><div class="api-form">' +
       '<div class="section-desc" style="padding:0 0 10px">' +
-        '从学校教务系统导出的课表 .ics 文件导入，可以一次选多个文件。导入后，聊天和通话时角色会知道你“按课表今天/明天有什么课”。课表只当作计划，角色不会断言你真的在教室。' +
+        '从学校教务系统导出的课表 .ics 文件导入，可以一次选多个文件。导入后，聊天和通话时角色会知道你“按课表今天/明天有什么课”。课表只当作计划，角色不会断言你真的在教室。你在聊天里提到某节课要准备、停课，或让角色提醒你某件事，角色会自己记在下面的“批注与提醒”里。' +
       '</div>' +
       '<input type="file" id="sched-file" accept=".ics,.ICS,text/calendar" multiple style="display:none">' +
       '<button class="btn-pill btn-full" id="btn-sched-pick">选择 ICS 文件</button>' +
@@ -415,6 +415,11 @@ function openSchedulePage() {
           '<div class="toggle-track"></div><div class="toggle-thumb"></div></label>' +
       '</div>' +
     '</div>' +
+    '<div class="setting-section"><div class="api-form">' +
+      '<div class="form-label">批注与提醒</div>' +
+      '<div id="sched-notes"></div>' +
+      '<button class="btn-pill btn-full" id="btn-note-add" style="margin-top:10px">添加批注 / 提醒</button>' +
+    '</div></div>' +
     '<div class="setting-section"><div class="api-form">' +
       '<div class="form-label" id="sched-saved-title">已导入的课程</div>' +
       '<div id="sched-saved"></div>' +
@@ -448,6 +453,26 @@ async function initSchedulePage(page) {
     if (settingsPage) updateRowValues(settingsPage)
   }
   await refreshSaved()
+
+  var notesBox = page.querySelector('#sched-notes')
+  var refreshNotes = function() { return schedRenderNotes(notesBox) }
+  await refreshNotes()
+  page.querySelector('#btn-note-add').addEventListener('click', function() { openScheduleNoteModal(refreshNotes) })
+  notesBox.addEventListener('click', async function(ev) {
+    var el = ev.target.closest('[data-act]')
+    if (!el) return
+    var id = el.getAttribute('data-id')
+    var kind = el.getAttribute('data-kind')
+    var nd = await schedNotesLoad()
+    if (el.getAttribute('data-act') === 'del') {
+      if (kind === 'r') nd.reminders = nd.reminders.filter(function(r) { return r.id !== id })
+      else nd.notes = nd.notes.filter(function(n) { return n.id !== id })
+    } else {
+      nd.reminders.forEach(function(r) { if (r.id === id) { r.done = true; r.doneAt = Date.now() } })
+    }
+    await schedNotesSave(nd)
+    await refreshNotes()
+  })
 
   page.querySelector('#btn-sched-pick').addEventListener('click', function() { fileEl.click() })
 
@@ -524,38 +549,308 @@ function scheduleNow() {
   return { date: o.year + '-' + p2(o.month) + '-' + p2(o.day), time: p2(o.hour) + ':' + p2(o.minute) }
 }
 
-function scheduleLines(events, day, nowTime) {
+// ===== 批注与提醒（和课表分开存，重新导入课表不会冲掉）=====
+// notes：对某一天、某节课（或整天）的批注，如“要 pre”“取消了”
+// reminders：某一天要做的事，如“去办签证”
+var SCHEDULE_NOTES_KEY = 'userScheduleNotes'
+var SCHEDULE_NOTES_MAX = 200
+var SCHEDULE_REMINDERS_MAX = 100
+
+async function schedNotesLoad() {
+  var rec = await db.config.get(SCHEDULE_NOTES_KEY)
+  var v = rec && rec.value
+  return {
+    notes: (v && Array.isArray(v.notes)) ? v.notes : [],
+    reminders: (v && Array.isArray(v.reminders)) ? v.reminders : []
+  }
+}
+async function schedNotesSave(data) {
+  await db.config.put({ key: SCHEDULE_NOTES_KEY, value: data })
+}
+function schedNewId(prefix) { return prefix + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6) }
+function schedClip(s, n) { return String(s == null ? '' : s).replace(/\s+/g, ' ').trim().slice(0, n) }
+function schedIsDay(s) { return /^\d{4}-\d{2}-\d{2}$/.test(String(s || '')) }
+function schedWeekdayOf(day) { return '周' + SCHEDULE_WEEKDAYS[schedDow(schedDayMs(day))] }
+// 课名模糊匹配：互相包含就算（“高级英语”和“高级英语（二）”）
+function schedCourseMatch(a, b) {
+  var x = String(a || '').toLowerCase().replace(/\s+/g, '')
+  var y = String(b || '').toLowerCase().replace(/\s+/g, '')
+  return !!x && !!y && (x.indexOf(y) !== -1 || y.indexOf(x) !== -1)
+}
+// AI 可以写 date（YYYY-MM-DD），也可以写 days_from_today（0=今天，1=明天…）
+function schedResolveDay(u, today) {
+  if (!u) return ''
+  if (schedIsDay(u.date)) return u.date
+  if (u.days_from_today != null && u.days_from_today !== '') {
+    var n = Number(u.days_from_today)
+    if (isFinite(n) && n >= -3 && n <= 90) return schedAddDays(today, Math.round(n))
+  }
+  return ''
+}
+
+// 登记批注/提醒。upd = { notes:[{date|days_from_today, course, text, cancelled}], reminders:[{date|days_from_today, time, text}], done:[关键词] }
+async function schedApplyUpdates(upd, source) {
+  if (!upd || typeof upd !== 'object') return 0
+  var data = await schedNotesLoad()
+  var sched = await scheduleLoad()
+  var today = scheduleNow().date
+  var now = Date.now()
+  var changed = 0
+
+  ;(Array.isArray(upd.notes) ? upd.notes : []).slice(0, 6).forEach(function(u) {
+    var day = schedResolveDay(u, today)
+    if (!day) return
+    var text = schedClip(u.text, 40)
+    var cancelled = u.cancelled === true || u.cancelled === 'true'
+    var uncancel = u.cancelled === false || u.cancelled === 'false'
+    if (!text && !cancelled && !uncancel) return
+    var course = schedClip(u.course, 20)
+    var courseName = ''
+    if (course) {
+      var matched = sched.events.filter(function(e) { return e.date === day && schedCourseMatch(e.name, course) })
+      courseName = matched.length ? matched[0].name : course
+    }
+    var hit = data.notes.filter(function(n) { return n.date === day && n.course === courseName })[0]
+    if (hit) {
+      if (text) hit.text = text
+      if (cancelled) hit.cancelled = true
+      if (uncancel) hit.cancelled = false
+      hit.updatedAt = now
+    } else {
+      data.notes.push({ id: schedNewId('sn'), date: day, course: courseName, text: text, cancelled: cancelled, createdAt: now, source: source || 'chat' })
+    }
+    changed++
+  })
+
+  ;(Array.isArray(upd.reminders) ? upd.reminders : []).slice(0, 6).forEach(function(u) {
+    var day = schedResolveDay(u, today)
+    if (!day) return
+    var text = schedClip(u.text, 40)
+    if (!text) return
+    var time = /^\d{2}:\d{2}$/.test(String(u.time || '')) ? String(u.time) : ''
+    var hit = data.reminders.filter(function(r) { return r.date === day && schedCourseMatch(r.text, text) })[0]
+    if (hit) {
+      hit.text = text
+      if (time) hit.time = time
+      hit.done = false
+      hit.updatedAt = now
+    } else {
+      data.reminders.push({ id: schedNewId('sr'), date: day, time: time, text: text, done: false, createdAt: now, source: source || 'chat' })
+    }
+    changed++
+  })
+
+  ;(Array.isArray(upd.done) ? upd.done : []).slice(0, 6).forEach(function(k) {
+    var key = schedClip(k, 30)
+    if (key.length < 2) return
+    data.reminders.forEach(function(r) {
+      if (!r.done && schedCourseMatch(r.text, key)) { r.done = true; r.doneAt = now; changed++ }
+    })
+  })
+
+  if (!changed) return 0
+  var cutoff = schedAddDays(today, -14)
+  data.notes = data.notes.filter(function(n) { return n.date >= cutoff }).slice(-SCHEDULE_NOTES_MAX)
+  data.reminders = data.reminders.filter(function(r) { return r.date >= cutoff }).slice(-SCHEDULE_REMINDERS_MAX)
+  await schedNotesSave(data)
+  return changed
+}
+
+// ===== 注入聊天的课表上下文：每轮只放“今天”，18:00 以后再加“明天”；批注跟着课走；提醒事项单独一块 =====
+function scheduleLines(events, day, nowTime, notes) {
+  var dayNotes = (notes || []).filter(function(n) { return n.date === day })
   var list = events.filter(function(e) { return e.date === day }).sort(function(a, b) { return a.start.localeCompare(b.start) })
-  if (!list.length) return '- 没有排课'
-  return list.map(function(e) {
+  var used = {}
+  var lines = list.map(function(e) {
+    var mine = dayNotes.filter(function(n) { return n.course && schedCourseMatch(e.name, n.course) })
+    mine.forEach(function(n) { used[n.id] = true })
+    var cancelled = mine.some(function(n) { return n.cancelled })
     var status = ''
-    if (nowTime) status = nowTime < e.start ? '（稍后）' : (nowTime < e.end ? '（按计划正在进行）' : '（已结束）')
-    return '- ' + e.start + '–' + e.end + ' ' + e.name + (e.location ? '｜' + e.location : '') + status
-  }).join('\n')
+    if (cancelled) status = '（用户说这节课取消了）'
+    else if (nowTime) status = nowTime < e.start ? '（稍后）' : (nowTime < e.end ? '（按计划正在进行）' : '（已结束）')
+    var tail = mine.filter(function(n) { return n.text }).map(function(n) { return '【批注：' + n.text + '】' }).join('')
+    return '- ' + e.start + '–' + e.end + ' ' + e.name + (e.location ? '｜' + e.location : '') + status + tail
+  })
+  dayNotes.forEach(function(n) {
+    if (used[n.id]) return
+    var what = (n.cancelled ? '取消了' : '') + (n.cancelled && n.text ? '；' : '') + (n.text || '')
+    lines.push('- 批注' + (n.course ? '（' + n.course + '）' : '（当天）') + '：' + what)
+  })
+  return lines.length ? lines.join('\n') : '- 没有排课'
+}
+
+// 近几天要做的事：今天、未来 3 天，以及刚过期 2 天内还没标完成的
+function scheduleRemindersText(nd, now) {
+  var today = now.date
+  var from = schedAddDays(today, -2)
+  var to = schedAddDays(today, 3)
+  var items = nd.reminders.filter(function(r) { return !r.done && r.date >= from && r.date <= to })
+    .sort(function(a, b) { return (a.date + (a.time || '99:99')).localeCompare(b.date + (b.time || '99:99')) })
+  if (!items.length) return ''
+  var lines = items.map(function(r) {
+    var label
+    if (r.date === today) label = '今天'
+    else if (r.date === schedAddDays(today, 1)) label = '明天'
+    else if (r.date === schedAddDays(today, 2)) label = '后天'
+    else if (r.date < today) label = r.date.slice(5) + '（已过日期，不确定做了没有）'
+    else label = r.date.slice(5) + '（' + schedWeekdayOf(r.date) + '）'
+    return '- ' + label + (r.time ? ' ' + r.time : '') + '：' + r.text
+  })
+  return '【用户的提醒事项（用户自己说过或记下的事）】\n' + lines.join('\n') +
+    '\n使用方式：到了当天（或前一天晚上），找合适的时机像关心对方的人那样顺口提醒一次，不要像念清单，也不要每句话都提；聊天记录里已经提醒过的事不要反复说。如果用户说已经做了或不用做了，以用户说的为准。'
 }
 
 window.ScheduleCtx = {
   build: async function() {
     try {
       var data = await scheduleLoad()
-      if (data.enabled === false || !data.events.length) return ''
+      if (data.enabled === false) return ''
+      var nd = await schedNotesLoad()
       var now = scheduleNow()
-      var last = data.events.reduce(function(m, e) { return e.date > m ? e.date : m }, '')
-      if (last < schedAddDays(now.date, -7)) return '' // 学期已经结束一周以上，不再注入
-      var weekday = function(day) { return '周' + SCHEDULE_WEEKDAYS[schedDow(schedDayMs(day))] }
-      var text = '【课表（用户导入的课程表，只是计划，不代表用户实际到课）】\n' +
-        '今天 ' + now.date + '（' + weekday(now.date) + '），现在 ' + now.time + '：\n' +
-        scheduleLines(data.events, now.date, now.time)
-      if (Number(now.time.slice(0, 2)) >= 18) {
-        var tomorrow = schedAddDays(now.date, 1)
-        text += '\n明天 ' + tomorrow + '（' + weekday(tomorrow) + '）：\n' + scheduleLines(data.events, tomorrow, '')
+      var parts = []
+      if (data.events.length) {
+        var last = data.events.reduce(function(m, e) { return e.date > m ? e.date : m }, '')
+        if (last >= schedAddDays(now.date, -7)) { // 学期已经结束一周以上，不再注入课表
+          var weekday = function(day) { return '周' + SCHEDULE_WEEKDAYS[schedDow(schedDayMs(day))] }
+          var text = '【课表（用户导入的课程表，只是计划，不代表用户实际到课）】\n' +
+            '今天 ' + now.date + '（' + weekday(now.date) + '），现在 ' + now.time + '：\n' +
+            scheduleLines(data.events, now.date, now.time, nd.notes)
+          if (Number(now.time.slice(0, 2)) >= 18) {
+            var tomorrow = schedAddDays(now.date, 1)
+            text += '\n明天 ' + tomorrow + '（' + weekday(tomorrow) + '）：\n' + scheduleLines(data.events, tomorrow, '', nd.notes)
+          }
+          text += '\n使用方式：只在话题合适时自然提及，不要每句话都说课表；用“按课表/按计划”的说法，不要断言用户此刻真的在教室或已经到课；如果用户说停课、请假或没去，以用户说的为准；带【批注】的是用户自己说过的安排或准备，可以顺口关心一下。'
+          parts.push(text)
+        }
       }
-      text += '\n使用方式：只在话题合适时自然提及，不要每句话都说课表；用“按课表/按计划”的说法，不要断言用户此刻真的在教室或已经到课；如果用户说停课、请假或没去，以用户说的为准。'
-      return text
+      var rem = scheduleRemindersText(nd, now)
+      if (rem) parts.push(rem)
+      return parts.join('\n\n')
     } catch (e) {
       return ''
     }
+  },
+  // 聊天里 AI 登记批注/提醒（wechat.js 调用）
+  applyUpdates: function(upd) { return schedApplyUpdates(upd, 'chat') },
+  // 日期对照：给 AI 把“周四”“下周三”换算成 days_from_today 用
+  dateMapLine: function() {
+    try {
+      var today = scheduleNow().date
+      var out = []
+      for (var i = 0; i < 8; i++) {
+        var d = schedAddDays(today, i)
+        out.push(i + '=' + (i === 0 ? '今天' : i === 1 ? '明天' : i === 2 ? '后天' : '') + d.slice(5) + schedWeekdayOf(d))
+      }
+      return out.join('，')
+    } catch (e) { return '' }
   }
+}
+
+// ===== 课表页里的“批注与提醒”：列表 + 手动添加 =====
+function schedNoteRowHTML(kind, it, today) {
+  var esc = settingsEscHtml
+  var isRem = kind === 'r'
+  var done = isRem && it.done
+  var title = isRem ? it.text : ((it.course ? it.course + '：' : '当天：') + (it.cancelled ? '【取消】' : '') + (it.text || ''))
+  var meta = (isRem ? '提醒' : '批注') + ' · ' + it.date.slice(5) + ' ' + schedWeekdayOf(it.date) + (it.time ? ' ' + it.time : '') +
+    (it.source === 'chat' ? ' · 聊天里记的' : '') + (done ? ' · 已完成' : (isRem && it.date < today ? ' · 已过期' : ''))
+  return '<div style="display:flex;align-items:flex-start;gap:8px;padding:9px 0;border-bottom:1px solid rgba(128,128,128,.15)">' +
+    '<div style="flex:1;min-width:0">' +
+      '<div style="font-size:14px;line-height:1.5;word-break:break-word;' + (done ? 'text-decoration:line-through;opacity:.55' : '') + '">' + esc(title) + '</div>' +
+      '<div style="font-size:12px;color:var(--c-hint);margin-top:2px">' + esc(meta) + '</div>' +
+    '</div>' +
+    (isRem && !done ? '<span data-act="done" data-kind="r" data-id="' + esc(it.id) + '" style="font-size:13px;color:var(--c-accent);padding:2px 6px;cursor:pointer">完成</span>' : '') +
+    '<span data-act="del" data-kind="' + kind + '" data-id="' + esc(it.id) + '" style="font-size:13px;color:var(--c-red);padding:2px 6px;cursor:pointer">删除</span>' +
+  '</div>'
+}
+
+async function schedRenderNotes(box) {
+  var nd = await schedNotesLoad()
+  var today = scheduleNow().date
+  var cutoff = schedAddDays(today, -14)
+  var rows = []
+  nd.reminders.forEach(function(r) { if (r.date >= cutoff) rows.push({ kind: 'r', it: r, key: r.date + (r.time || '') }) })
+  nd.notes.forEach(function(n) { if (n.date >= cutoff) rows.push({ kind: 'n', it: n, key: n.date + '00' }) })
+  rows.sort(function(a, b) { return a.key.localeCompare(b.key) })
+  box.innerHTML = rows.length
+    ? rows.map(function(r) { return schedNoteRowHTML(r.kind, r.it, today) }).join('')
+    : '<div style="color:var(--c-hint);font-size:13px;padding:6px 0">还没有批注或提醒。你在聊天里说“明天那节课要 pre”“周四停课”“周三提醒我交材料”，角色会自己记下来；也可以点下面的按钮手动添加。</div>'
+}
+
+function openScheduleNoteModal(onSaved) {
+  var esc = settingsEscHtml
+  var today = scheduleNow().date
+  var overlay = document.createElement('div')
+  overlay.className = 'sheet-overlay'
+  overlay.style.zIndex = '300'
+  var modal = document.createElement('div')
+  modal.className = 'center-modal'
+  modal.style.zIndex = '301'
+  modal.innerHTML =
+    '<div class="sheet-title" style="text-align:center">添加批注 / 提醒</div>' +
+    '<div style="padding:0 20px 8px;display:flex;flex-direction:column;gap:10px">' +
+      '<select class="input-field" id="sn-type"><option value="n">批注（某天或某节课）</option><option value="r">提醒（某天要做的事）</option></select>' +
+      '<input class="input-field" id="sn-date" type="date" value="' + esc(today) + '">' +
+      '<input class="input-field" id="sn-time" type="time" style="display:none">' +
+      '<select class="input-field" id="sn-course"></select>' +
+      '<input class="input-field" id="sn-text" placeholder="批注，如：要 pre，别迟到" maxlength="40">' +
+      '<label id="sn-cancel-wrap" style="font-size:13px;color:var(--c-sub);display:flex;align-items:center;gap:6px"><input type="checkbox" id="sn-cancel"> 这节课取消了</label>' +
+    '</div>' +
+    '<div class="sheet-actions"><button class="btn-pill" id="sn-cancel-btn">取消</button><button class="btn-pill" id="sn-save">保存</button></div>'
+  var app = document.getElementById('app')
+  app.appendChild(overlay)
+  app.appendChild(modal)
+  requestAnimationFrame(function() { overlay.classList.add('show'); modal.classList.add('show') })
+  var close = function() {
+    overlay.classList.remove('show'); modal.classList.remove('show')
+    setTimeout(function() { overlay.remove(); modal.remove() }, 200)
+  }
+  var q = function(id) { return modal.querySelector(id) }
+
+  async function fillCourses() {
+    var sched = await scheduleLoad()
+    var day = q('#sn-date').value
+    var seen = {}
+    var opts = '<option value="">整天（不指定课程）</option>'
+    sched.events.filter(function(e) { return e.date === day }).forEach(function(e) {
+      if (seen[e.name]) return
+      seen[e.name] = true
+      opts += '<option value="' + esc(e.name) + '">' + esc(e.start + ' ' + e.name) + '</option>'
+    })
+    q('#sn-course').innerHTML = opts
+  }
+  function syncType() {
+    var isRem = q('#sn-type').value === 'r'
+    q('#sn-time').style.display = isRem ? '' : 'none'
+    q('#sn-course').style.display = isRem ? 'none' : ''
+    q('#sn-cancel-wrap').style.display = isRem ? 'none' : 'flex'
+    q('#sn-text').placeholder = isRem ? '提醒内容，如：去办签证' : '批注，如：要 pre，别迟到'
+  }
+  q('#sn-type').addEventListener('change', syncType)
+  q('#sn-date').addEventListener('change', fillCourses)
+  fillCourses()
+  syncType()
+  overlay.addEventListener('click', close)
+  q('#sn-cancel-btn').addEventListener('click', close)
+  q('#sn-save').addEventListener('click', async function() {
+    var day = q('#sn-date').value
+    var text = q('#sn-text').value.trim()
+    var isRem = q('#sn-type').value === 'r'
+    if (!schedIsDay(day)) { window.toast('请选择日期'); return }
+    var cancelled = !isRem && q('#sn-cancel').checked
+    if (!text && !cancelled) { window.toast(isRem ? '请填写提醒内容' : '请填写批注内容，或勾选“取消了”'); return }
+    try {
+      var n = await schedApplyUpdates(isRem
+        ? { reminders: [{ date: day, time: q('#sn-time').value, text: text }] }
+        : { notes: [{ date: day, course: q('#sn-course').value, text: text, cancelled: cancelled }] }, 'manual')
+      if (!n) { window.toast('没有保存成功'); return }
+      close()
+      window.toast('已保存')
+      if (onSaved) onSaved()
+    } catch (e) {
+      window.toast('保存失败：' + (e.message || e))
+    }
+  })
 }
 
 // ===== Fish Audio 语音配置 =====
