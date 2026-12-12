@@ -747,6 +747,27 @@ ${MISS_BEAUTY_CLASS_TEXT}`
       .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
   }
 
+  // 最近一场线下见面（不含剧本）：返回 { ongoing, startedAt, endedAt }，没有则返回 null
+  window.getLastMeetingInfo = async function(ownerUid, chatId, charId) {
+    try {
+      const rows = (await db.offlineChats.where('charId').equals(charId).toArray())
+        .filter(m => Number(m.ownerUid) === Number(ownerUid) && Number(m.chatId) === Number(chatId) && m.mode !== 'script')
+      if (!rows.length) return null
+      const open = rows.filter(m => !m.endedAt)
+      if (open.length) {
+        return { ongoing: true, startedAt: Math.min(...open.map(m => Number(m.createdAt) || Date.now())), endedAt: 0 }
+      }
+      const last = rows.reduce((a, b) => ((Number(b.endedAt) || 0) > (Number(a.endedAt) || 0) ? b : a))
+      const key = last.sessionId || last.endedAt
+      const session = rows.filter(m => (m.sessionId || m.endedAt) === key)
+      const endedAt = Number(last.endedAt) || 0
+      return { ongoing: false, startedAt: Math.min(...session.map(m => Number(m.createdAt) || endedAt)), endedAt }
+    } catch (e) {
+      console.warn('[miss-you] 读取最近见面失败：', e)
+      return null
+    }
+  }
+
   async function addOfflineMessage(ownerUid, chatId, charId, mode, role, content) {
     const row = {
       ownerUid, chatId, charId, mode, role, content,

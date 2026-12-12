@@ -8199,10 +8199,51 @@ function formatWechatInteractionGap(milliseconds) {
   return parts.join('') || '0分钟'
 }
 
+// 如果两次线上互动之间夹着一场已结束的线下见面，就把见面信息挂上去，并把间隔改成从见面结束算起
+async function attachWechatMeetingToGap(gapContext, ownerUid, chatId, charId) {
+  if (!gapContext || typeof window.getLastMeetingInfo !== 'function') return gapContext
+  try {
+    const m = await window.getLastMeetingInfo(ownerUid, chatId, charId)
+    if (m && !m.ongoing && m.endedAt > gapContext.previousTime && m.endedAt <= gapContext.currentTime) {
+      return { ...gapContext, meeting: m, gapMs: Math.max(0, gapContext.currentTime - m.endedAt) }
+    }
+  } catch (_) {}
+  return gapContext
+}
+
+// 如果这段"互动间隔"里夹着一场已结束的线下见面，就把见面信息挂上去，并把间隔改成从见面结束算起
+async function attachWechatMeetingToGap(gapContext, ownerUid, chatId, charId) {
+  if (!gapContext || typeof window.getLastMeetingInfo !== 'function') return gapContext
+  try {
+    const m = await window.getLastMeetingInfo(ownerUid, chatId, charId)
+    if (m && !m.ongoing && m.endedAt > gapContext.previousTime && m.endedAt <= gapContext.currentTime) {
+      return { ...gapContext, meeting: m, gapMs: Math.max(0, gapContext.currentTime - m.endedAt) }
+    }
+  } catch (_) {}
+  return gapContext
+}
+
+function roughWechatMeetingAgo(ms) {
+  const min = Math.floor(Math.max(0, ms) / 60000)
+  if (min < 10) return '刚刚结束'
+  if (min < 60) return '结束不到一小时'
+  const h = Math.floor(min / 60)
+  if (h < 24) return `结束约${h}小时`
+  return `结束约${Math.floor(h / 24)}天`
+}
+
 function buildWechatTransientTimeNotice(gapContext, nowTimestamp, tzConfig) {
-  if (!gapContext || gapContext.gapMs <= WECHAT_TIME_CONTEXT_GAP_MS) return ''
+  if (!gapContext) return ''
+  const meeting = gapContext.meeting && !gapContext.meeting.ongoing ? gapContext.meeting : null
+  if (gapContext.gapMs <= WECHAT_TIME_CONTEXT_GAP_MS && !meeting) return ''
   const nowText = buildWechatTimeContextText(nowTimestamp, tzConfig)
   if (!nowText) return ''
+  if (meeting) {
+    const startText = buildWechatTimeContextText(meeting.startedAt, tzConfig)
+    const endText = buildWechatTimeContextText(meeting.endedAt, tzConfig)
+    const agoText = roughWechatMeetingAgo(nowTimestamp - meeting.endedAt)
+    return `[系统时间提示：现在是${nowText}。你们刚刚线下见过面（从${startText}到${endText}，已结束，${agoText}），现在回到线上微信聊天。不要说成很久没见，把线下见面里发生的事当作刚发生的，自然承接。不要直接复述本提示。]`
+  }
   const gapText = formatWechatInteractionGap(gapContext.gapMs)
   return `[系统时间提示：现在是${nowText}，距离上次互动已过去${gapText}。此前话题可能已经中断，请结合人设、当前时段、消息发送时间和对话内容，判断是自然承接还是重新开启话题。不要直接复述本提示。]`
 }
@@ -8244,7 +8285,9 @@ async function generateAIReply(chatId, charId, options = {}) {
   const system = await buildChatSystem(char, loreSegments, charName, userName, userNick, stickerNames, tzConfig, timeSettings, thoughtTemplate, memoryCtx, bilingualSettings, imageGenEnabled, options.replyRequirement, idleContext, chatId)
   const avatarCtx = await buildWechatAvatarContext(charId)
   const nowTimestamp = Date.now()
-  const gapContext = calculateWechatReplyGap(context.gapTimeline || context.timeline, options, nowTimestamp)
+  const gapContext = await attachWechatMeetingToGap(
+    calculateWechatReplyGap(context.gapTimeline || context.timeline, options, nowTimestamp),
+    _wechatUid, chatId, charId)
   const timeNotice = buildWechatTransientTimeNotice(gapContext, nowTimestamp, tzConfig)
   const baseMessages = avatarCtx ? [avatarCtx.imageMessage].concat(history) : history
   const baseFallbackMessages = avatarCtx
