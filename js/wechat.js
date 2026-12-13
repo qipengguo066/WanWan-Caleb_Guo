@@ -4300,6 +4300,9 @@ function buildPlusPanelHTML() {
             <button class="plus-item" data-type="shop-approval">
               <div class="plus-icon"><i class="fa-solid fa-cart-shopping"></i></div><span>购物审批</span>
             </button>
+            <button class="plus-item" data-type="panty-today">
+              <div class="plus-icon"><i class="fa-solid fa-shirt"></i></div><span>内裤库</span>
+            </button>
           </div>
         </div>
       </div>
@@ -6207,6 +6210,7 @@ function startPrivateAIReply(chatId, charId, options = {}) {
         idleTriggerMode: options.idleTriggerMode,
         idleMinutes: options.idleMinutes,
         reminderItems: options.reminderItems,
+        forcePanty: options.forcePanty,
         impulseHint: options.impulseHint,
         allowMcp: options.allowMcp === true
       })
@@ -8517,7 +8521,8 @@ async function getPrivateReplyIdleContext(chatId, options = {}) {
       idleMinutes: Number.isFinite(explicitIdleMinutes) ? Math.max(1, explicitIdleMinutes) : 1,
       lastAssistantMessageCreatedAt: 0,
       impulseHint: String(options?.impulseHint || ''),
-      reminderItems: Array.isArray(options?.reminderItems) ? options.reminderItems : []
+      reminderItems: Array.isArray(options?.reminderItems) ? options.reminderItems : [],
+      forcePanty: !!options?.forcePanty
     }
   }
   const messages = await db.messages.where('chatId').equals(Number(chatId)).sortBy('createdAt')
@@ -8578,7 +8583,25 @@ async function buildChatSystem(char, loreCtx, charName, userName, userNick, stic
   const loreAfterBlock = loreSeg.after
     ? `# 【补充世界观设定】\n${loreSeg.after}\n\n---\n\n`
     : ''
-    let system = buildSystemPart5(charName, userName, thoughtTemplate) +
+  // 内裤库与周期（要在拼 system 之前算好：输出格式里要用到 pantyFormatText）
+  let pantyFormatText = ''
+  let pantyContextText = ''
+  try {
+    if (chatId != null) _pantyReqByChat.delete(chatId)
+    if (window.WardrobeCtx && typeof window.WardrobeCtx.promptFor === 'function') {
+      const pw = await window.WardrobeCtx.promptFor({
+        proactive: !!(idleContext && idleContext.enabled),
+        force: !!(idleContext && idleContext.forcePanty),
+        charId: char && char.id
+      })
+      if (pw) {
+        pantyContextText = pw.contextText || ''
+        pantyFormatText = pw.formatText || ''
+        if (pw.req && chatId != null) _pantyReqByChat.set(chatId, pw.req)
+      }
+    }
+  } catch (e) { console.warn('[wechat] 内裤库上下文失败', e) }
+    let system = buildSystemPart5(charName, userName, thoughtTemplate, pantyFormatText) +
     buildSystemBilingualPart(bilingualSettings) +
     buildSystemPart1(char, charName, loreSeg.middle, loreSeg.before) +
     loreAfterBlock +
@@ -8593,19 +8616,7 @@ async function buildChatSystem(char, loreCtx, charName, userName, userNick, stic
   if (window.ProseGuard && window.ProseGuard.isEnabled('wechat')) system += '\n\n# 【文风】\n' + window.ProseGuard.styleRule({ short: true, prefix: '- ' })
   const scheduleCtxChat = await getScheduleContext()
   if (scheduleCtxChat) system += '\n\n' + scheduleCtxChat
-  // 内裤库与周期：周期情况每轮都带一行；“主动发消息”的那一轮才会给候选并允许发小程序卡片
-  let pantyFormatText = ''
-  try {
-    if (chatId != null) _pantyReqByChat.delete(chatId)
-    if (window.WardrobeCtx && typeof window.WardrobeCtx.promptFor === 'function') {
-      const pw = await window.WardrobeCtx.promptFor({ proactive: !!(idleContext && idleContext.enabled), charId: char && char.id })
-      if (pw) {
-        if (pw.contextText) system += '\n\n' + pw.contextText
-        pantyFormatText = pw.formatText || ''
-        if (pw.req && chatId != null) _pantyReqByChat.set(chatId, pw.req)
-      }
-    }
-  } catch (e) { console.warn('[wechat] 内裤库上下文失败', e) }
+  if (pantyContextText) system += '\n\n' + pantyContextText
   const charSchedChat = await getCharScheduleContext(chatId, charName)
   if (charSchedChat) system += '\n\n' + charSchedChat
   if (idleContext?.enabled && idleContext.mode === 'followup') system += '\n\n' + buildSystemFollowupPart(idleContext)
@@ -8725,7 +8736,7 @@ ${memoryCtx}
 }
 
 // 系统提示词Part5：输出格式
-function buildSystemPart5(charName, userName, thoughtTemplate) {
+function buildSystemPart5(charName, userName, thoughtTemplate, pantyFormatText = '') {
   const thoughtRule = normalizeThoughtTemplateConfig(thoughtTemplate)
   const thoughtLine = thoughtRule.enabled && thoughtRule.promptSuffix.trim()
     ? `- "thought"：${charName}此刻真实的心声原文，至少10个字，${_WECHAT_THOUGHT_MAX}字以内。**每轮必须更新，不得为空。**必须额外遵守这个心声格式要求：${thoughtRule.promptSuffix.trim()}。这个格式只允许写进 JSON 顶层字段 "thought"，**禁止写进 reply**。若 chain 非空，thought 须与 chain 一致、更短。`
@@ -8978,6 +8989,7 @@ function handlePlusAction(chatPage, type) {
     case 'location':   showLocationSheet(chatPage); break
     case 'link':       showVirtualLinkSheet(chatPage); break
     case 'shop-approval': showShopApprovalPage(chatPage); break
+    case 'panty-today': window.wdOpenToday && window.wdOpenToday(chatPage); break
   }
 }
 
@@ -9078,12 +9090,23 @@ function renderShopApprovalCard(data, msg, isSelf) {
 
 // ===== 内裤库小程序卡片（点开才看到）=====
 function buildPantyFallbackText(data, msg) {
+  if (data && data.k === 'share') return `[她把内裤库里的一条分享给你：${data.nm || '一条内裤'}${data.mt ? '（' + data.mt + '）' : ''}]`
   const opened = msg && msg.pantyOpened ? '，她已点开' : '，她还没点开'
   if (data && data.k === 'peek') return `[你发出的内裤库小程序卡片：想看看她今天的状态${opened}（她怎么回应以后面的聊天消息为准）]`
   return `[你发出的内裤库小程序卡片：${(msg && msg.pantyInfo) || '今日挑选'}${opened}]`
 }
 
 function renderPantyCard(data, msg, isSelf) {
+  if (data && data.k === 'share') {
+    return `
+    <div class="msg-card panty-card card-${isSelf ? 'self' : 'other'}" data-panty-msg="${msg.id}" onclick="wdOpenPantyCard(${msg.id})" style="width:224px;max-width:100%;border-radius:14px;overflow:hidden;cursor:pointer;background:var(--c-card,#fff);border:1px solid rgba(127,127,127,.22);text-align:left">
+      <div style="padding:8px 12px;font-size:12px;color:#8a8a8a;display:flex;gap:6px;align-items:center"><i class="fa-solid fa-shirt"></i><span>内裤库</span><span style="margin-left:auto">小程序</span></div>
+      <div style="padding:10px 12px 12px;border-top:1px solid rgba(127,127,127,.15);display:flex;gap:10px;align-items:center">
+        ${data.th ? `<img src="${wcEscHtml(data.th)}" alt="" style="width:56px;height:56px;border-radius:10px;object-fit:cover;flex:none">` : ''}
+        <div style="min-width:0"><div style="font-size:15px;font-weight:600;color:var(--c-text,inherit);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${wcEscHtml(data.nm || '内裤')}</div><div style="font-size:12px;color:#8a8a8a;line-height:1.5">${wcEscHtml(data.mt || '')}</div></div>
+      </div>
+    </div>`
+  }
   const peek = data && data.k === 'peek'
   const opened = !!(msg && msg.pantyOpened)
   const title = peek ? '想看看你今天的状态' : '今日挑选'
@@ -9098,6 +9121,50 @@ function renderPantyCard(data, msg, isSelf) {
       </div>
     </div>`
 }
+
+// 从内裤库页面把消息发进某个角色的聊天（转发用）
+window.wdSendToChat = async function(charId, content, extra) {
+  const cid = Number(charId)
+  const chat = await db.chats.where('[ownerUid+charId]').equals([_wechatUid, cid]).first()
+  if (!chat) throw new Error('还没有和 TA 的聊天')
+  if (window.isCallActiveWith?.(cid)) throw new Error('通话中，无法发送消息')
+  const msg = { chatId: chat.id, charId: cid, role: 'user', content, createdAt: Date.now() }
+  if (extra && typeof extra === 'object') Object.assign(msg, extra)
+  const id = await addPrivateMessageIdempotently(msg)
+  clearPrivateReplyVersions(chat.id)
+  const cw = _getVisibleChatWindow('chat', chat.id)
+  if (cw) await refreshChat(cw, { scrollToBottom: true })
+  return { chatId: chat.id, msgId: id }
+}
+
+// 打开“今日内裤”小程序页（加号菜单 / 点角色发来的卡片都会来这里）
+async function openPantyToday(chatPage, extra) {
+  if (!window.WardrobeCtx) { window.toast && window.toast('内裤库还没加载：需要在页面里引入 wardrobe.js'); return }
+  if (!chatPage || chatPage.dataset.groupId) { window.toast && window.toast('只有私聊里能用内裤库'); return }
+  const chatId = parseInt(chatPage.dataset.chatId)
+  const charId = parseInt(chatPage.dataset.charId)
+  let roleName = 'TA'
+  try { roleName = getWechatDisplayName(await getWechatDisplayCharacter(charId)) || 'TA' } catch (_) {}
+  await window.WardrobeCtx.openToday(Object.assign({
+    chatId, charId, roleName,
+    sendToChat: async ({ text, photos }) => {
+      if (text) await sendUserMsg(chatPage, text)
+      for (const ph of (photos || [])) await sendRealPhotoFromUrl(chatPage, ph, '')
+    },
+    askRolePick: async () => {
+      if (isAIReplyPending('chat', chatId)) { window.toast && window.toast('TA 正在回复中，等一下再试'); return false }
+      if (window.isCallActiveWith?.(charId)) { window.toast && window.toast('通话中，等挂了再说'); return false }
+      const started = startPrivateAIReply(chatId, charId, {
+        idleTriggerMode: 'reminder', idleMinutes: 1, forcePanty: true,
+        reminderItems: [{ text: '她刚在内裤库里请你替她挑今天要穿的内裤，现在就挑（卡片会单独发出，聊天文字里不要说挑了哪条）', time: '', lateMinutes: 0 }]
+      })
+      if (!started) { window.toast && window.toast('现在没法发起，稍后再试'); return false }
+      window.toast && window.toast('已经请 TA 去挑了，等卡片发来')
+      return true
+    }
+  }, extra || {}))
+}
+window.wdOpenToday = function(chatPage) { return openPantyToday(chatPage) }
 
 window.wdOpenPantyCard = async function(msgId) {
   try {
@@ -9115,18 +9182,23 @@ window.wdOpenPantyCard = async function(msgId) {
       if (!msg.pantyOpened) { msg.pantyOpened = true; await db.messages.update(msg.id, { pantyOpened: true }) }
       document.querySelectorAll(`[data-panty-msg="${msg.id}"] .panty-state`).forEach(el => { el.textContent = '已查看' })
     }
+    if (d.k === 'share') {
+      await window.WardrobeCtx.openItemModal({ itemId: d.i, snapshot: { nm: d.nm, mt: d.mt, th: d.th } })
+      return
+    }
     if (d.k === 'peek') {
       await window.WardrobeCtx.openPeekModal({
         day: d.d, roleName, note: d.n, onOpened: markOpened,
         onSend: async ({ text, photo }) => {
           const cw = _getVisibleChatWindow('chat', msg.chatId) || document.getElementById('chat-window')
           if (!cw) throw new Error('请先打开和 TA 的聊天窗口')
-          if (photo) await sendUserMsg(cw, '__IMG__' + photo)
+          if (photo) await sendRealPhotoFromUrl(cw, photo, '')
           if (text) await sendUserMsg(cw, '今天的状态：' + text)
         }
       })
     } else {
-      await window.WardrobeCtx.openPickModal({ day: d.d, roleName, onOpened: markOpened })
+      const cw0 = _getVisibleChatWindow('chat', msg.chatId) || document.getElementById('chat-window')
+      await openPantyToday(cw0, { day: d.d, onOpened: markOpened })
     }
   } catch (e) {
     console.warn('[wechat] 打开内裤库卡片失败', e)
