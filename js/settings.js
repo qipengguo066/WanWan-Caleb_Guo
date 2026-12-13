@@ -194,6 +194,12 @@ function buildScheduleSection() {
       '<span class="row-value" id="val-schedule">未导入</span>' +
       '<i class="fa fa-angle-right row-chevron"></i>' +
     '</div>' +
+    '<div class="list-row clickable" id="row-wardrobe">' +
+      '<div class="row-icon-box"><i class="fa-solid fa-shirt"></i></div>' +
+      '<div class="row-body"><div class="row-label">内裤库</div></div>' +
+      '<span class="row-value">库存 · 周期</span>' +
+      '<i class="fa fa-angle-right row-chevron"></i>' +
+    '</div>' +
   '</div>'
 }
 
@@ -776,6 +782,23 @@ window.ScheduleCtx = {
   applyUpdates: function(upd, ctx) { return schedApplyUpdates(upd, (ctx && ctx.source) || 'chat', ctx) },
   // 到点主动提醒：返回“现在该提醒”的事项（wechat.js 定时巡检调用）
   // 条件：没完成、还没主动提醒过、日期是今天、时间已到（没写时间的按 09:00）
+  // 今天有没有课或日程（内裤库用：有课/日程的日子，角色第一条主动消息带今日挑选）
+  // 没被“取消”的课 + 今天还没完成的提醒；用户关了“让角色知道课表”就当没有
+  hasPlanToday: async function() {
+    try {
+      var data = await scheduleLoad()
+      if (data.enabled === false) return { count: 0, classes: 0, todos: 0 }
+      var nd = await schedNotesLoad()
+      var today = scheduleNow().date
+      var dayNotes = nd.notes.filter(function(n) { return n.date === today })
+      var wholeDayOff = dayNotes.some(function(n) { return !n.course && n.cancelled })
+      var classes = wholeDayOff ? 0 : data.events.filter(function(e) {
+        return e.date === today && !dayNotes.some(function(n) { return n.course && n.cancelled && schedCourseMatch(e.name, n.course) })
+      }).length
+      var todos = nd.reminders.filter(function(r) { return !r.done && r.date === today }).length
+      return { count: classes + todos, classes: classes, todos: todos }
+    } catch (e) { return { count: 0, classes: 0, todos: 0 } }
+  },
   dueReminders: async function() {
     try {
       var data = await scheduleLoad()
@@ -4673,6 +4696,11 @@ async function loadSettingsValues(page) {
   page.querySelector('#row-fish-config').addEventListener('click', openFishConfigPage)
   var schedRow = page.querySelector('#row-schedule')
   if (schedRow) schedRow.addEventListener('click', openSchedulePage)
+  var wardrobeRow = page.querySelector('#row-wardrobe')
+  if (wardrobeRow) wardrobeRow.addEventListener('click', function() {
+    if (window.showWardrobePage) window.showWardrobePage()
+    else window.toast('内裤库还没加载：需要在页面里引入 wardrobe.js')
+  })
   page.querySelector('#row-image-gen-config').addEventListener('click', openImageGenConfigPage)
   page.querySelector('#row-font').addEventListener('click', openFontPage)
   page.querySelector('#row-wallpaper').addEventListener('click', openWallpaperPage)
