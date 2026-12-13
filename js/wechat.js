@@ -6201,6 +6201,7 @@ function startPrivateAIReply(chatId, charId, options = {}) {
         replyRequirement: options.replyRequirement,
         idleTriggerMode: options.idleTriggerMode,
         idleMinutes: options.idleMinutes,
+        reminderItems: options.reminderItems,
         impulseHint: options.impulseHint,
         allowMcp: options.allowMcp === true
       })
@@ -6224,7 +6225,7 @@ function startPrivateAIReply(chatId, charId, options = {}) {
       }
       await updateCharacterStatusFromAI(chatId, charId, status)
       try {
-        if (_aiResult && _aiResult.userSchedule && window.ScheduleCtx && window.ScheduleCtx.applyUpdates) await window.ScheduleCtx.applyUpdates(_aiResult.userSchedule)
+        if (_aiResult && _aiResult.userSchedule && window.ScheduleCtx && window.ScheduleCtx.applyUpdates) await window.ScheduleCtx.applyUpdates(_aiResult.userSchedule, { chatId, charId, source: 'chat' })
       } catch (e) { console.warn('[wechat] 登记用户日程失败', e) }
       await applyShopApprovalFromReply(chatId, _aiResult)
       _activeReplyFailCount.delete(chatId)
@@ -6314,8 +6315,12 @@ function startPrivateAIReply(chatId, charId, options = {}) {
       }
       else console.warn('[wechat] AI 回复失败:', e)
       if (e.diagnostic) console.warn('[wechat] AI 回复诊断:', e.diagnostic)
+      // 到点提醒没发出去：撤销“已提醒”标记，稍后再试
+      if (options.reminderIds && window.ScheduleCtx && window.ScheduleCtx.releaseReminded) {
+        try { await window.ScheduleCtx.releaseReminded(options.reminderIds) } catch (_) {}
+      }
       // 主动回复失败：10 分钟后重试，最多连续 3 次（以前失败后会一直等到下一条新消息才可能再触发）
-      if (options.idleTriggerMode) {
+      if (options.idleTriggerMode && options.idleTriggerMode !== 'reminder') {
         const fails = (_activeReplyFailCount.get(chatId) || 0) + 1
         _activeReplyFailCount.set(chatId, fails)
         if (fails < 3) {
@@ -6849,17 +6854,85 @@ async function runWechatActiveReplyCheck() {
   }
 }
 
+// ===== 到点主动提醒用户事项（课表页“批注与提醒”里登记的提醒）=====
+// 聊天或通话里登记的提醒会记下来源聊天，到点回到同一个聊天提醒；手动添加的用没有来源，挑最近聊过的私聊。
+// 只有应用开着（或开了“强力保活”）时才会触发；错过的当天提醒，回到应用后补发一次。
+let _userReminderChecking = false
+
+async function resolveReminderChat(r) {
+  const own = String(_wechatUid)
+  if (r.chatId != null) {
+    const chat = await db.chats.get(Number(r.chatId))
+    if (chat && String(chat.ownerUid) === own) {
+      const ch = await db.characters.get(chat.charId)
+      if (ch && ch.type !== 'online_friend') return { chatId: chat.id, charId: chat.charId }
+    }
+  }
+  const chats = (await db.chats.toArray()).filter(c => String(c.ownerUid) === own)
+  let best = null
+  let bestAt = -1
+  for (const c of chats) {
+    const ch = await db.characters.get(c.charId)
+    if (!ch || ch.type === 'online_friend') continue
+    const last = await db.messages.where('chatId').equals(c.id).last()
+    const at = Number(last?.createdAt) || 0
+    if (at > bestAt) { best = c; bestAt = at }
+  }
+  return best ? { chatId: best.id, charId: best.charId } : null
+}
+
+async function runUserReminderCheck() {
+  if (_userReminderChecking) return
+  if (!_wechatUid || !db?.chats || !window.ScheduleCtx || typeof window.ScheduleCtx.dueReminders !== 'function') return
+  _userReminderChecking = true
+  try {
+    const due = await window.ScheduleCtx.dueReminders()
+    if (!due.length) return
+    // 同一个聊天里同时到点的提醒合并成一条
+    const groups = new Map()
+    for (const r of due) {
+      const target = await resolveReminderChat(r)
+      if (!target) continue
+      if (!groups.has(target.chatId)) groups.set(target.chatId, { target, items: [] })
+      groups.get(target.chatId).items.push(r)
+    }
+    for (const { target, items } of groups.values()) {
+      if (isAIReplyPending('chat', target.chatId)) continue
+      if (window.isCallActiveWith?.(target.charId)) continue
+      const ids = items.map(x => x.id)
+      await window.ScheduleCtx.markReminded(ids)
+      const started = startPrivateAIReply(target.chatId, target.charId, {
+        idleTriggerMode: 'reminder',
+        idleMinutes: 1,
+        reminderItems: items.map(x => ({ text: x.text, time: x.time, lateMinutes: x.lateMinutes })),
+        reminderIds: ids
+      })
+      if (!started) await window.ScheduleCtx.releaseReminded(ids)
+    }
+  } catch (err) {
+    console.warn('[wechat] 到点提醒巡检失败:', err)
+  } finally {
+    _userReminderChecking = false
+  }
+}
+
 function ensureWechatActiveReplyMonitorStarted() {
   if (_wechatActiveReplyMonitorStarted) return
   _wechatActiveReplyMonitorStarted = true
   runWechatActiveReplyCheck().catch(err => console.warn('[wechat] 主动回复首轮巡检异常:', err))
+  runUserReminderCheck().catch(err => console.warn('[wechat] 到点提醒首轮巡检异常:', err))
   setInterval(() => {
     runWechatActiveReplyCheck().catch(err => console.warn('[wechat] 主动回复巡检异常:', err))
   }, CHAT_ACTIVE_REPLY_CHECK_MS)
+  // 提醒要按分钟到点，单独用 30 秒一次的轻量巡检（只读一个配置项）
+  setInterval(() => {
+    runUserReminderCheck().catch(err => console.warn('[wechat] 到点提醒巡检异常:', err))
+  }, 30 * 1000)
   // 从后台/锁屏回到前台时立刻巡检一次，不用等下一个 2 分钟
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       runWechatActiveReplyCheck().catch(err => console.warn('[wechat] 主动回复巡检异常:', err))
+      runUserReminderCheck().catch(err => console.warn('[wechat] 到点提醒巡检异常:', err))
     }
   })
 }
@@ -8162,7 +8235,7 @@ function calculateWechatReplyGap(timeline, options = {}, nowTimestamp = Date.now
   const interactions = getWechatTimedInteractions(timeline)
   if (!interactions.length) return null
   const last = interactions[interactions.length - 1]
-  const isIdleTriggered = options?.idleTriggerMode === 'followup' || options?.idleTriggerMode === 'auto_reply'
+  const isIdleTriggered = options?.idleTriggerMode === 'followup' || options?.idleTriggerMode === 'auto_reply' || options?.idleTriggerMode === 'reminder'
 
   if (isIdleTriggered || last.role === 'assistant') {
     const gapMs = Number(nowTimestamp) - last.time
@@ -8399,7 +8472,7 @@ async function getChatLorebookContext(chatId, charId, recentMsgs) {
 }
 
 async function getPrivateReplyIdleContext(chatId, options = {}) {
-  const triggerMode = ['followup', 'auto_reply'].includes(options?.idleTriggerMode)
+  const triggerMode = ['followup', 'auto_reply', 'reminder'].includes(options?.idleTriggerMode)
     ? options.idleTriggerMode
     : ''
   const explicitIdleMinutes = parseInt(options?.idleMinutes, 10)
@@ -8409,7 +8482,8 @@ async function getPrivateReplyIdleContext(chatId, options = {}) {
       mode: triggerMode,
       idleMinutes: Number.isFinite(explicitIdleMinutes) ? Math.max(1, explicitIdleMinutes) : 1,
       lastAssistantMessageCreatedAt: 0,
-      impulseHint: String(options?.impulseHint || '')
+      impulseHint: String(options?.impulseHint || ''),
+      reminderItems: Array.isArray(options?.reminderItems) ? options.reminderItems : []
     }
   }
   const messages = await db.messages.where('chatId').equals(Number(chatId)).sortBy('createdAt')
@@ -8490,6 +8564,7 @@ async function buildChatSystem(char, loreCtx, charName, userName, userNick, stic
   if (idleContext?.enabled && idleContext.mode === 'followup') system += '\n\n' + buildSystemFollowupPart(idleContext)
   if (idleContext?.enabled && idleContext.mode === 'followup' && idleContext.impulseHint) system += '\n\n' + idleContext.impulseHint
   if (idleContext?.enabled && idleContext.mode === 'auto_reply') system += '\n\n' + buildSystemAutoReplyPart(idleContext)
+  if (idleContext?.enabled && idleContext.mode === 'reminder') system += '\n\n' + buildSystemReminderPart(idleContext)
   const requirement = String(replyRequirement || '').trim()
   if (requirement) {
     system += `\n\n# 【回复要求】\n这是用户对本次回复提出的要求。\n回复要求：${requirement}`
@@ -8510,6 +8585,22 @@ function buildSystemFollowupPart(followupContext) {
 
 无论哪种走向，语气和强弱都由你们的关系亲密度、当前情绪张力、角色性格和当前时间点决定，必须符合人设与上下文。
 你可以自然流露“怎么还没回我”之类的情绪（如果符合关系与性格）。不要机械重复你上一条消息的原文，也不要原地打转；无论是承接旧话题还是换新话题，都要让聊天实际往前推进。不要在消息里解释这条消息为什么会出现。`
+}
+
+// 到点提醒：用户自己说过/让你记下的事，现在到点了，角色主动发消息提醒
+function buildSystemReminderPart(ctx) {
+  const userName = _wechatUser?.name || '用户'
+  const items = (ctx?.reminderItems || []).slice(0, 5)
+  const lines = items.map(it => {
+    const late = it.lateMinutes >= 15 ? '（原定时间已经过了一会儿）' : ''
+    return `- ${it.time ? it.time + ' ' : ''}${it.text}${late}`
+  }).join('\n')
+  return `# 【到点提醒规则】
+
+当前情景：下面这些事是${userName}自己说过、或让你记下的，现在到点了：
+${lines}
+
+你这次**必须主动发送至少一条微信消息**，把上面的事提醒给${userName}。像关心对方的人顺口说一句，用你自己的语气和称呼，可以带点关心；不要像闹钟或清单那样念，不要加“提醒事项”之类的标题。如果聊天记录里${userName}已经说过做完了，就不用再提；有多件事就在一两句里自然带到。不要在消息里解释这条消息为什么会出现。`
 }
 
 function buildSystemAutoReplyPart(idleContext) {
@@ -21324,9 +21415,44 @@ const CALL_AI_JSON_SCHEMA = {
     type: 'object',
     properties: {
       scene: { type: 'string' },
-      speech: { type: 'string' }
+      speech: { type: 'string' },
+      user_schedule: {
+        type: 'object',
+        properties: {
+          notes: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                days_from_today: { type: 'integer' },
+                course: { type: 'string' },
+                text: { type: 'string' },
+                cancelled: { type: 'string', enum: ['', 'true', 'false'] }
+              },
+              required: ['days_from_today', 'course', 'text', 'cancelled'],
+              additionalProperties: false
+            }
+          },
+          reminders: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                days_from_today: { type: 'integer' },
+                time: { type: 'string' },
+                text: { type: 'string' }
+              },
+              required: ['days_from_today', 'time', 'text'],
+              additionalProperties: false
+            }
+          },
+          done: { type: 'array', items: { type: 'string' } }
+        },
+        required: ['notes', 'reminders', 'done'],
+        additionalProperties: false
+      }
     },
-    required: ['scene', 'speech'],
+    required: ['scene', 'speech', 'user_schedule'],
     additionalProperties: false
   }
 }
@@ -21432,6 +21558,8 @@ function buildCallRecentHistoryPart(textHistory) {
 }
 
 function buildCallOutputFormat(callType) {
+  const userName = window._wechatUser?.name || '用户'
+  const dateMap = (window.ScheduleCtx && window.ScheduleCtx.dateMapLine) ? window.ScheduleCtx.dateMapLine() : ''
   const sceneDesc = callType === 'video'
     ? '当前画面和环境音的描写（描述用户在视频中看到的画面以及听到的环境音），20-80字'
     : '当前环境音的描写（描述用户在电话中听到的背景声音），10-50字'
@@ -21441,8 +21569,10 @@ function buildCallOutputFormat(callType) {
 字段说明：
 - "scene"：${sceneDesc}
 - "speech"：你说的话（语音内容），自然口语，像真人通话一样
+- "user_schedule"：**每次都必须写这个字段**。平时写 {"notes":[],"reminders":[],"done":[]}。当${userName}在这通电话里说到自己课表、日程上的变化，或明确让你记一件事、到时候提醒${userName}——比如某节课要做准备（pre、交作业、带东西）、停课、取消、改时间，或者某天要去办的事——就把它记进去：notes 每项 {"days_from_today":整数,"course":"课程名关键词，不确定写空字符串","text":"批注，15字内","cancelled":"true"或"false"或""（没提到取消就写空字符串）}；reminders 每项 {"days_from_today":整数,"time":"HH:MM，没说具体时间写空字符串","text":"提醒内容，15字内"}；done 里放已经做完或不用做的提醒的关键词。days_from_today 对照（序号=从今天起第几天）：${dateMap}。只记${userName}明确说了的事，不要自己猜；记了之后要在 speech 里自然带一句（比如“记下啦，周三我提醒你”），不要只写字段。
 
-✅ 正确示例：{"scene":"房间里很安静，偶尔传来翻书的声音","speech":"喂？怎么啦，突然打电话过来"}
+✅ 正确示例：{"scene":"房间里很安静，偶尔传来翻书的声音","speech":"喂？怎么啦，突然打电话过来","user_schedule":{"notes":[],"reminders":[],"done":[]}}
+✅ 有要记的事：{"scene":"…","speech":"行，记下啦，周三下午我提醒你交材料","user_schedule":{"notes":[],"reminders":[{"days_from_today":3,"time":"14:00","text":"交材料"}],"done":[]}}
 ❌ 错误：好的，我来回复：{"scene":"...","speech":"..."}${window.ProseGuard && window.ProseGuard.isEnabled('wechat') ? '\n\n【文风】\n' + window.ProseGuard.styleRule({ short: true, prefix: '- ' }) : ''}`
 }
 
@@ -22073,9 +22203,14 @@ async function sendCallAIRequest(page) {
       if (_callState === 'idle') return
     }
 
+    // 通话里提到的课表/日程变化、要提醒的事：登记到“批注与提醒”（不等它，别拖慢通话）
+    if (parsed.userSchedule && window.ScheduleCtx && window.ScheduleCtx.applyUpdates) {
+      Promise.resolve(window.ScheduleCtx.applyUpdates(parsed.userSchedule, { chatId: _callChatId, charId: _callCharId, source: 'call' }))
+        .catch(e => console.warn('[call] 登记用户日程失败', e))
+    }
     _callHistory.push({
       role: 'assistant',
-      content: JSON.stringify(parsed),
+      content: JSON.stringify({ scene: parsed.scene, speech: parsed.speech }),
       scene: parsed.scene,
       speech: parsed.speech,
       timestamp: Date.now()
@@ -22117,7 +22252,8 @@ function extractCallJson(raw) {
     const obj = JSON.parse(text)
     return {
       scene: String(obj.scene || ''),
-      speech: String(obj.speech || '')
+      speech: String(obj.speech || ''),
+      userSchedule: (obj.user_schedule && typeof obj.user_schedule === 'object' && !Array.isArray(obj.user_schedule)) ? obj.user_schedule : null
     }
   } catch (e) {
     const sceneMatch = raw.match(/"scene"\s*:\s*"((?:[^"\\]|\\.)*)"/s)
