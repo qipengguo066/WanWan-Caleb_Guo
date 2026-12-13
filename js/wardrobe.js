@@ -126,8 +126,8 @@
     return {
       items: [],
       picks: {},
-      cycle: { periods: [], periodLen: 5, cycleLen: 28, syncedAt: 0 },
-      prefs: { enabled: true, shareCycle: true, planDayPick: true, roleInitiate: true, roleId: null, heavyDays: 4 }
+      cycle: { periods: [], periodLen: 5, cycleLen: 28, syncedAt: 0, lh: [] },
+      prefs: { enabled: true, shareCycle: true, planDayPick: true, roleInitiate: true, roleId: null, heavyDays: 4, shareFertile: false }
     }
   }
   function normPhotos(list) {
@@ -151,6 +151,7 @@
     d.cycle.periodLen = Math.min(10, Math.max(2, Number(cyc.periodLen) || 5))
     d.cycle.cycleLen = Math.min(45, Math.max(20, Number(cyc.cycleLen) || 28))
     d.cycle.syncedAt = Number(cyc.syncedAt) || 0
+    d.cycle.lh = (Array.isArray(cyc.lh) ? cyc.lh : []).filter(isDay).sort().filter((x, i, a) => a.indexOf(x) === i)
     d.cycle.periods = (Array.isArray(cyc.periods) ? cyc.periods : [])
       .filter(p => p && isDay(p.start))
       .map(p => ({ start: p.start, end: isDay(p.end) && p.end >= p.start ? p.end : null }))
@@ -160,6 +161,7 @@
     d.prefs = {
       enabled: bool(pf.enabled, true), shareCycle: bool(pf.shareCycle, true),
       planDayPick: bool(pf.planDayPick, true), roleInitiate: bool(pf.roleInitiate, true),
+      shareFertile: pf.shareFertile === true,
       roleId: pf.roleId ?? null, heavyDays: Math.min(7, Math.max(0, pf.heavyDays === undefined ? 4 : Number(pf.heavyDays) || 0))
     }
     d.items = (Array.isArray(v.items) ? v.items : []).filter(i => i && i.id).map(i => ({
@@ -182,7 +184,7 @@
     Object.keys(v.picks || {}).forEach(day => {
       if (!isDay(day)) return
       const e = v.picks[day] || {}
-      const pk = e.pick && e.pick.itemId ? { itemId: String(e.pick.itemId), note: String(e.pick.note || ''), charId: e.pick.charId ?? null, at: Number(e.pick.at) || Date.now(), opened: !!e.pick.opened, worn: !!e.pick.worn } : null
+      const pk = e.pick && e.pick.itemId ? { itemId: String(e.pick.itemId), note: String(e.pick.note || ''), charId: e.pick.charId ?? null, at: Number(e.pick.at) || Date.now(), opened: !!e.pick.opened, worn: !!e.pick.worn, wornItemId: e.pick.wornItemId ? String(e.pick.wornItemId) : '' } : null
       const pe = e.peek ? { note: String(e.peek.note || ''), charId: e.peek.charId ?? null, at: Number(e.peek.at) || Date.now(), opened: !!e.peek.opened, reply: String(e.peek.reply || '') } : null
       if (pk || pe) picks[day] = { pick: pk, peek: pe }
     })
@@ -226,15 +228,47 @@
   }
 
   // ===== 周期推算 =====
+  // 典型周期长度：有 2 次以上记录就按最近几次的平均（苹果也是至少记两次才开始预测），不合理的间隔会被忽略
   function estCycleLen(c) {
     const s = c.periods.map(p => p.start)
-    if (s.length >= 3) {
+    if (s.length >= 2) {
       const gaps = []
-      for (let i = Math.max(1, s.length - 3); i < s.length; i++) gaps.push(diffDays(s[i - 1], s[i]))
-      const avg = Math.round(gaps.reduce((a, b) => a + b, 0) / gaps.length)
-      if (avg >= 21 && avg <= 40) return avg
+      for (let i = Math.max(1, s.length - 6); i < s.length; i++) {
+        const g = diffDays(s[i - 1], s[i])
+        if (g >= 15 && g <= 60) gaps.push(g)
+      }
+      if (gaps.length) {
+        const avg = Math.round(gaps.reduce((x, y) => x + y, 0) / gaps.length)
+        if (avg >= 21 && avg <= 40) return avg
+      }
     }
     return c.cycleLen
+  }
+  function md(day) { const p = String(day).split('-'); return Number(p[1]) + '/' + Number(p[2]) }
+  // 预测的受孕窗口（对照苹果“经期追踪”的说明）：
+  //  · 窗口共 6 天；日历法：下次经期开始日往前减 13 天（黄体期）当排卵日，窗口 = 排卵日及前 5 天
+  //  · 有排卵试纸阳性时，窗口第 5 天对齐第一次阳性那天
+  //  · 至少记过两次经期才开始预测
+  // 苹果自己有心率等数据加持，这里没有，所以只是近似，不能当避孕依据。
+  function fertileWindows(data, day) {
+    const c = data.cycle
+    if (c.periods.length < 2) return []
+    const past = c.periods.filter(p => p.start <= day)
+    const last = past[past.length - 1] || c.periods[0]
+    const len = estCycleLen(c)
+    const lhs = (c.lh || []).filter(d => d >= last.start && d < shiftDay(last.start, len + 7)).sort()
+    const out = []
+    for (let k = 0; k < 4; k++) {
+      const ns = shiftDay(last.start, len * (k + 1))
+      if (k === 0 && lhs.length) {
+        const pos = lhs[0]
+        out.push({ start: shiftDay(pos, -4), end: shiftDay(pos, 1), ovulation: shiftDay(pos, 1), nextStart: ns, viaLH: true })
+      } else {
+        const ovu = shiftDay(ns, -13)
+        out.push({ start: shiftDay(ovu, -5), end: ovu, ovulation: ovu, nextStart: ns, viaLH: false })
+      }
+    }
+    return out
   }
   function cycleStatus(data, day) {
     const c = data.cycle
@@ -249,6 +283,20 @@
     if (last) {
       out.nextStart = shiftDay(last.start, estCycleLen(c))
       out.daysToNext = diffDays(day, out.nextStart)
+    }
+    out.fertile = null
+    out.fertileText = ''
+    if (c.periods.length < 2) {
+      out.fertileText = '受孕窗口：再记一次经期后开始预测（苹果的经期追踪也是至少记两次才预测）'
+    } else {
+      const fw = fertileWindows(data, day).find(w => w.end >= day)
+      if (fw) {
+        const inW = day >= fw.start
+        out.fertile = Object.assign({}, fw, { inWindow: inW, daysToStart: diffDays(day, fw.start) })
+        out.fertileText = inW
+          ? '今天在预测的受孕窗口内（' + md(fw.start) + '–' + md(fw.end) + '，共 6 天，' + (fw.viaLH ? '按排卵试纸阳性对齐，' : '') + '排卵日约 ' + md(fw.ovulation) + '）'
+          : '预测的受孕窗口：' + md(fw.start) + '–' + md(fw.end) + '（还有 ' + diffDays(day, fw.start) + ' 天开始）'
+      }
     }
     if (cur) {
       out.inPeriod = true
@@ -400,6 +448,19 @@
 .wd-pick-name{font-size:18px;font-weight:600;margin:10px 0 4px}
 .wd-pick-meta{font-size:13px;color:var(--c-sub,#666);line-height:1.7}
 .wd-pick-say{margin-top:10px;padding:10px 12px;border-radius:12px;background:rgba(7,193,96,.09);font-size:14px;line-height:1.6}
+
+.wd-cal{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin:8px 12px;text-align:center}
+.wd-cal-h{font-size:11px;color:var(--c-hint,#999)}
+.wd-cal-d{aspect-ratio:1/1;display:flex;align-items:center;justify-content:center;font-size:12px;border-radius:50%;position:relative;color:var(--c-text,inherit)}
+.wd-cal-d.fert:not(.log){background:#cde8f8;color:#1d4663}
+.wd-cal-d.pred{border:1.5px dashed #e5484d;color:#e5484d}
+.wd-cal-d.log{background:#e5484d;color:#fff}
+.wd-cal-d.ovu::after{content:'';position:absolute;bottom:3px;width:5px;height:5px;border-radius:50%;background:#8e6bbf}
+.wd-cal-d.today{outline:2px solid var(--c-accent,#07c160);outline-offset:1px;font-weight:700}
+.wd-legend{display:flex;gap:12px;flex-wrap:wrap;margin:0 12px;font-size:11px;color:var(--c-hint,#999)}
+.wd-legend i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:4px;vertical-align:-1px}
+.wd-mock{margin:8px 12px}
+.wd-mock .msg-card{pointer-events:none}
 `
     document.head.appendChild(st)
   }
@@ -606,6 +667,35 @@
   }
 
   // ----- 周期 · 设置 -----
+  function calendarHTML(data, today) {
+    const c = data.cycle
+    const wins = fertileWindows(data, today)
+    const inWin = d => wins.some(w => d >= w.start && d <= w.end)
+    const isOvu = d => wins.some(w => w.ovulation === d)
+    const len = estCycleLen(c)
+    const last = c.periods.filter(p => p.start <= today).pop()
+    const predicted = []
+    if (last) for (let k = 1; k <= 3; k++) { const s = shiftDay(last.start, len * k); predicted.push([s, shiftDay(s, c.periodLen - 1)]) }
+    const rangeEnd = p => p.end || shiftDay(p.start, c.periodLen - 1)
+    const logged = d => d <= today && c.periods.some(p => d >= p.start && d <= rangeEnd(p))
+    const predP = d => !logged(d) && (predicted.some(r => d >= r[0] && d <= r[1]) || c.periods.some(p => d > today && d >= p.start && d <= rangeEnd(p)))
+    const first = shiftDay(today, -7)
+    const dow = new Date(dayUTC(first)).getUTCDay()
+    const startDay = shiftDay(first, -dow)
+    let h = '<div class="wd-cal">' + ['日', '一', '二', '三', '四', '五', '六'].map(x => '<div class="wd-cal-h">' + x + '</div>').join('')
+    for (let i = 0; i < 42; i++) {
+      const d = shiftDay(startDay, i)
+      const parts = d.split('-').map(Number)
+      const cls = ['wd-cal-d']
+      if (logged(d)) cls.push('log'); else if (predP(d)) cls.push('pred')
+      if (inWin(d)) cls.push('fert')
+      if (isOvu(d)) cls.push('ovu')
+      if (d === today) cls.push('today')
+      h += '<div class="' + cls.join(' ') + '">' + (parts[2] === 1 ? parts[1] + '/' + parts[2] : parts[2]) + '</div>'
+    }
+    h += '</div><div class="wd-legend"><span><i style="background:#e5484d"></i>已记的经期</span><span><i style="border:1.5px dashed #e5484d"></i>预测经期</span><span><i style="background:#cde8f8"></i>预测受孕窗口</span><span><i style="background:#8e6bbf"></i>预测排卵日</span></div>'
+    return h
+  }
   function renderCycle(page) {
     const st = page._wd, data = st.data, today = dayOf(Date.now())
     const c = data.cycle, p = data.prefs
@@ -613,11 +703,16 @@
     const rec = c.periods.slice().reverse().slice(0, 6)
     const tg = (key, title, sub) => '<label class="wd-toggle"><span>' + title + '<small>' + sub + '</small></span><input type="checkbox" data-pref="' + key + '"' + (p[key] ? ' checked' : '') + '></label>'
     let html = '<div class="wd-box"><b>今天</b>　' + esc(cyc.text) +
-      (cyc.nextStart ? '<br>下次预计：' + esc(longDay(cyc.nextStart)) : '') +
+      (cyc.nextStart ? '<br>下次经期预计：' + esc(longDay(cyc.nextStart)) : '') +
+      '<br>' + esc(cyc.fertileText) +
       (c.syncedAt ? '<br>上次从健康导入：' + esc(new Date(c.syncedAt).toLocaleString()) : '') + '</div>'
-    html += '<div class="wd-row" style="flex-wrap:wrap;gap:8px"><button class="wd-btn pri" type="button" data-act="period-start">今天来了</button>' +
+    html += calendarHTML(data, today)
+    html += '<div class="wd-box" style="margin-top:8px">受孕窗口是按日历法的估算：参照苹果“经期追踪”公开的规则，下次经期开始日往前减 13 天当排卵日，窗口是排卵日及前 5 天共 6 天，至少记过两次经期才会预测。苹果还会用心率、手腕温度来修正，这里没有，所以只是近似，<b>不能用来避孕，也不能判断是否怀孕</b>。</div>'
+    html += '<div class="wd-row" style="flex-wrap:wrap;gap:8px;margin-top:8px"><button class="wd-btn pri" type="button" data-act="period-start">今天来了</button>' +
       '<button class="wd-btn" type="button" data-act="period-end">今天结束了</button>' +
       '<span style="flex:1"></span><input type="date" class="input-field" id="wd-period-date" max="' + today + '" style="width:150px"><button class="wd-btn" type="button" data-act="period-add">补记</button></div>'
+    html += '<div class="wd-row" style="flex-wrap:wrap;gap:6px;margin-top:8px"><button class="wd-btn" type="button" data-act="lh-add">记一次排卵试纸阳性（今天）</button>' +
+      (c.lh || []).slice(-3).map(d => '<span class="wd-chip">' + esc(md(d)) + ' 阳性 <a data-act="lh-del" data-d="' + esc(d) + '" style="margin-left:4px">×</a></span>').join('') + '</div>'
     html += '<div class="wd-sec"><span>最近的经期</span></div>'
     html += rec.length ? rec.map(r => '<div class="wd-toggle"><span>' + esc(r.start.slice(5)) + ' → ' + esc(r.end ? r.end.slice(5) : '（按 ' + c.periodLen + ' 天推算）') + '</span><button class="wd-btn danger" type="button" data-act="period-del" data-start="' + esc(r.start) + '">删除</button></div>').join('')
       : '<div class="wd-box">还没有记录。可以手动点上面的按钮，也可以从苹果健康导入（见下面）。</div>'
@@ -628,13 +723,17 @@
       '<div class="wd-modal-actions"><button class="wd-btn pri" type="button" data-act="import">解析并导入</button></div></div>'
     html += '<div class="wd-sec"><span>周期参数</span></div>' +
       '<div class="wd-num">经期一般持续 <input type="number" min="2" max="10" data-num="periodLen" value="' + c.periodLen + '"> 天</div>' +
-      '<div class="wd-num">周期一般 <input type="number" min="20" max="45" data-num="cycleLen" value="' + c.cycleLen + '"> 天（有 3 次以上记录会自动按实际推算）</div>' +
+      '<div class="wd-num">周期一般 <input type="number" min="20" max="45" data-num="cycleLen" value="' + c.cycleLen + '"> 天（记满 2 次以上会自动按实际推算）</div>' +
       '<div class="wd-num">量大期（只穿安睡裤）是前 <input type="number" min="0" max="7" data-num="heavyDays" value="' + p.heavyDays + '"> 天，填 0 表示没有</div>'
     html += '<div class="wd-sec"><span>角色相关</span></div>' +
       tg('enabled', '让角色参与挑选', '关掉后，角色看不到内裤库，也不会弹卡片') +
       tg('shareCycle', '让角色知道我的周期', '聊天里角色会知道今天是经期第几天') +
+      tg('shareFertile', '也让角色知道预测的受孕窗口', '默认关闭；需要先打开上一项') +
       tg('planDayPick', '有课或日程的日子，TA 的第一条主动消息带今日挑选', '点开卡片才能看到挑了哪条') +
       tg('roleInitiate', '没课的日子，TA 也可以自己决定要不要弹', '比如期末周想看看你今天的状态；每天最多一次')
+    html += '<div class="wd-sec"><span>预览</span></div>' +
+      '<div class="wd-box">角色发来的卡片要等到“主动消息”才会出现。想先看看长什么样，点下面预览：会显示聊天里的卡片样子，并打开今日页面（预览不会保存任何东西）。聊天里点加号 → 内裤库，也可以随时打开今日页面。</div>' +
+      '<div class="wd-row"><button class="wd-btn pri" type="button" data-act="preview">预览卡片和今日页面</button></div>'
     page.querySelector('#wd-body').innerHTML = html
   }
 
@@ -706,6 +805,16 @@
     } else if (act === 'period-del') {
       await wdUpdate(st.uid, d => { d.cycle.periods = d.cycle.periods.filter(p => p.start !== t.dataset.start) })
       refresh(page)
+    } else if (act === 'lh-add') {
+      const today = dayOf(Date.now())
+      await wdUpdate(st.uid, d => { if (!d.cycle.lh.includes(today)) d.cycle.lh.push(today) })
+      toast('记下了，受孕窗口会按它对齐')
+      refresh(page)
+    } else if (act === 'lh-del') {
+      await wdUpdate(st.uid, d => { d.cycle.lh = d.cycle.lh.filter(x => x !== t.dataset.d) })
+      refresh(page)
+    } else if (act === 'preview') {
+      openToday({ uid: st.uid, preview: true, roleName: st.role ? st.role.name : 'TA' })
     } else if (act === 'import') {
       const text = page.querySelector('#wd-import-text').value
       let n = 0
@@ -966,7 +1075,7 @@
     let html = '<div class="wd-hero" id="wd-hero">' + (it.photos[0]?.thumb ? '<img src="' + esc(it.photos[0].thumb) + '" alt="">' : '<i class="fa-regular fa-image"></i>') + '</div>' +
       '<div class="wd-box" style="margin-top:0">' + esc(meta) + '<br>穿过 ' + it.wears.length + ' 次' + (it.wears[0] ? '，最近一次 ' + esc(it.wears[0].date) : '') + '</div>' +
       '<div class="wd-seg">' + Object.keys(STATUS).map(k => '<button type="button" data-act="status" data-v="' + k + '" class="' + (it.status === k ? 'on' : '') + '">' + STATUS[k] + '</button>').join('') + '</div>' +
-      '<div class="wd-row" style="gap:8px;flex-wrap:wrap"><button class="wd-btn pri" type="button" data-act="wear-today">今天穿这条</button><button class="wd-btn" type="button" data-act="wear-add">上传已穿照片</button></div>' +
+      '<div class="wd-row" style="gap:8px;flex-wrap:wrap"><button class="wd-btn pri" type="button" data-act="wear-today">今天穿这条</button><button class="wd-btn" type="button" data-act="wear-add">上传已穿照片</button><button class="wd-btn" type="button" data-act="share">转发到聊天</button></div>' +
       '<div class="wd-sec"><span>已穿记录 · ' + it.wears.length + '</span></div>'
     if (!it.wears.length) html += '<div class="wd-box">还没有记录</div>'
     it.wears.forEach(w => {
@@ -1011,6 +1120,19 @@
       await markWorn(st.uid, itemId, dayOf(Date.now()))
       toast('记下了，今天穿这条')
       rerender()
+    } else if (act === 'share') {
+      const it = st.data.items.find(i => i.id === itemId)
+      if (!it) return
+      if (!window.wdSendToChat) { toast('需要先更新 wechat.js 才能转发'); return }
+      if (!st.friends.length) { toast('还没有好友可以转发'); return }
+      const m = openModal('<div class="wd-modal-title">把「' + esc(it.name) + '」转发给谁</div>' + st.friends.map(f => '<button class="wd-btn wd-field" type="button" data-to="' + esc(f.id) + '">' + esc(f.name) + '</button>').join(''))
+      m.modal.addEventListener('click', async e => {
+        const b = e.target.closest('[data-to]')
+        if (!b) return
+        const f = st.friends.find(x => String(x.id) === b.dataset.to)
+        m.close()
+        try { await window.wdSendToChat(f.id, shareContent(it)); toast('已转发给 ' + f.name) } catch (err) { toast('转发失败：' + (err.message || err)) }
+      })
     } else if (act === 'wear-add') {
       const it = st.data.items.find(i => i.id === itemId)
       if (it) openWearForm(page, it, detail)
@@ -1148,6 +1270,172 @@
     }
   }
 
+  // ===== 转发：把一条内裤的信息发进聊天（带缩略图，点开看详情）=====
+  function shareContent(it) {
+    const meta = [it.color, it.material, it.fit].filter(Boolean).join(' · ')
+    return '__PANTY__' + JSON.stringify({ k: 'share', i: it.id, nm: it.name, mt: meta, th: (it.photos[0] && it.photos[0].thumb) || '' })
+  }
+  async function openItemModal(opts) {
+    injectStyle()
+    const uid = opts.uid || await wdOwnerUid()
+    const data = uid ? await wdLoad(uid) : null
+    const it = data && data.items.find(i => i.id === opts.itemId)
+    const snap = opts.snapshot || {}
+    const src = it && it.photos[0] ? ((await wdGetPhoto(uid, it.photos[0].id)) || it.photos[0].thumb) : (snap.th || '')
+    const m = openModal('<div class="wd-modal-title">内裤库</div>' +
+      '<div class="wd-hero" style="margin:6px 0;max-height:46vh">' + (src ? '<img src="' + esc(src) + '" alt="">' : '<i class="fa-regular fa-image"></i>') + '</div>' +
+      '<div class="wd-pick-name">' + esc(it ? it.name : (snap.nm || '内裤')) + '</div>' +
+      '<div class="wd-pick-meta">' + esc(it ? [it.color, it.material, it.fit, KINDS[it.kind]].filter(Boolean).join(' · ') : (snap.mt || '')) +
+      (it ? '<br>状态：' + STATUS[it.status] + '，穿过 ' + it.wears.length + ' 次' : '<br>这条已经不在库里了（只剩分享时的信息）') + '</div>' +
+      '<div class="wd-modal-actions"><button class="wd-btn" type="button" data-p="close">关闭</button>' + (it ? '<button class="wd-btn pri" type="button" data-p="lib">去内裤库</button>' : '') + '</div>')
+    m.modal.addEventListener('click', ev => {
+      const b = ev.target.closest('[data-p]')
+      if (!b) return
+      m.close()
+      if (b.dataset.p === 'lib') window.showWardrobePage()
+    })
+  }
+
+  // ===== 今日页面：加号菜单 / 点角色发来的卡片都到这里（当天的内容，和“库存”分开）=====
+  function mockCardHTML(kind) {
+    const peek = kind === 'peek'
+    return '<div class="msg-card panty-card" style="width:224px;max-width:100%;border-radius:14px;overflow:hidden;background:var(--c-card,#fff);border:1px solid rgba(127,127,127,.22);text-align:left">' +
+      '<div style="padding:8px 12px;font-size:12px;color:#8a8a8a;display:flex;gap:6px;align-items:center"><i class="fa-solid fa-shirt"></i><span>内裤库</span><span style="margin-left:auto">小程序</span></div>' +
+      '<div style="padding:10px 12px 12px;border-top:1px solid rgba(127,127,127,.15)"><div style="font-size:15px;font-weight:600;margin-bottom:4px">' + (peek ? '想看看你今天的状态' : '今日挑选') + '</div>' +
+      '<div style="font-size:12px;color:#8a8a8a;line-height:1.5">' + (peek ? '今天忙吗？' : '点开才能看到～') + '</div>' +
+      '<div style="margin-top:8px;font-size:12px;color:var(--c-accent,#07c160)">点开 ›</div></div></div>'
+  }
+  async function openToday(opts) {
+    opts = opts || {}
+    if (document.getElementById('wardrobe-today')) return
+    injectStyle()
+    const uid = opts.uid || await wdOwnerUid()
+    if (!uid) { toast('没有找到当前账号'); return }
+    const day = opts.day || dayOf(Date.now())
+    const preview = !!opts.preview
+    const roleName = opts.roleName || 'TA'
+    let data = await wdLoad(uid)
+    const page = document.createElement('div')
+    page.id = 'wardrobe-today'
+    page.className = 'full-page miss-page wd-page'
+    page.innerHTML = '<div class="page-header miss-header"><button class="header-back" id="wd-t-back" type="button"><i class="fa fa-angle-left"></i></button><span class="header-title">今日内裤</span><span style="width:34px"></span></div>' +
+      '<div class="miss-body wd-body" id="wd-t-body"></div>' +
+      '<input type="file" accept="image/*" multiple id="wd-t-lib" hidden><input type="file" accept="image/*" capture="environment" id="wd-t-cam" hidden>'
+    const S = { chosen: null, files: [], send: false, busy: false }
+    const pk0 = data.picks[day]?.pick
+    if (pk0 && data.items.some(i => i.id === pk0.itemId)) S.chosen = pk0.wornItemId && data.items.some(i => i.id === pk0.wornItemId) ? pk0.wornItemId : pk0.itemId
+    else {
+      const w = data.items.find(i => i.wears.some(x => x.date === day))
+      if (w) S.chosen = w.id
+      else if (preview) { const r = data.items.find(i => i.status === 'ready') || data.items[0]; if (r) S.chosen = r.id }
+    }
+    if (!preview && pk0 && !pk0.opened) {
+      await wdUpdate(uid, d => { const x = d.picks[day]?.pick; if (x) x.opened = true })
+      if (opts.onOpened) { try { opts.onOpened() } catch (_) {} }
+    }
+    const q = s => page.querySelector(s)
+    function render() {
+      const it = S.chosen && data.items.find(i => i.id === S.chosen)
+      const pk = data.picks[day]?.pick
+      const todayWear = it && it.wears.find(w => w.date === day)
+      let h = ''
+      if (preview) h += '<div class="wd-box">预览：角色发来的卡片在聊天里是下面这样，点开就是这个页面。这里的操作都不会保存。</div><div class="wd-mock">' + mockCardHTML('pick') + '</div><div class="wd-mock">' + mockCardHTML('peek') + '</div>'
+      h += '<div class="wd-sec"><span>' + esc(longDay(day)) + '</span></div>'
+      if (it) {
+        const swapped = pk && pk.itemId !== it.id ? data.items.find(i => i.id === pk.itemId) : null
+        h += '<div class="wd-box"><b>' + esc(roleName) + '</b> 今天选择了这条：<b>【' + esc(it.name) + '】</b>' + (swapped ? '<br>（你换成了这条，原本 TA 挑的是「' + esc(swapped.name) + '」）' : '') + '</div>' +
+          '<div class="wd-hero" style="max-height:44vh">' + (it.photos[0]?.thumb ? '<img id="wd-t-hero" src="' + esc(it.photos[0].thumb) + '" alt="">' : '<i class="fa-regular fa-image"></i>') + '</div>' +
+          '<div class="wd-pick-meta" style="margin:0 12px">' + esc([it.color, it.material, it.fit, KINDS[it.kind]].filter(Boolean).join(' · ')) + '　状态：' + STATUS[it.status] + '</div>' +
+          (pk && pk.itemId === it.id && pk.note ? '<div class="wd-pick-say" style="margin:8px 12px">' + esc(pk.note) + '</div>' : '')
+        h += '<div class="wd-row" style="gap:8px;margin-top:8px"><button class="wd-btn" type="button" data-t="swap">换一条</button>' + (!pk && opts.askRolePick ? '<button class="wd-btn" type="button" data-t="ask">让 ' + esc(roleName) + ' 帮我挑</button>' : '') + '</div>'
+      } else {
+        h += '<div class="wd-box">' + esc(roleName) + ' 今天还没有挑。</div><div class="wd-row" style="gap:8px">' +
+          (opts.askRolePick ? '<button class="wd-btn pri" type="button" data-t="ask">让 ' + esc(roleName) + ' 帮我挑</button>' : '') + '<button class="wd-btn" type="button" data-t="swap">我自己选</button></div>'
+      }
+      h += '<div class="wd-sec"><span>来上传今天的内裤照片吧～</span></div><div class="wd-box">' +
+        (todayWear && todayWear.photos.length ? '<div style="margin-bottom:6px">今天已经存了 ' + todayWear.photos.length + ' 张：</div><div class="wd-thumbs" style="margin-bottom:8px">' + todayWear.photos.map(p => '<img src="' + esc(p.thumb) + '" alt="">').join('') + '</div>' : '') +
+        (S.files.length ? '<div class="wd-thumbs" style="margin-bottom:8px">' + S.files.map((f, i) => '<span style="position:relative"><img alt="" src="' + URL.createObjectURL(f) + '"><a data-t="rm" data-i="' + i + '" style="position:absolute;top:2px;right:6px;color:#fff;background:rgba(0,0,0,.55);border-radius:50%;width:18px;height:18px;text-align:center;line-height:18px;font-size:12px">×</a></span>').join('') + '</div>' : '') +
+        '<div class="wd-row" style="padding:0;gap:8px"><button class="wd-btn" type="button" data-t="lib">上传图库（可多选）</button><button class="wd-btn" type="button" data-t="cam">拍照</button></div>' +
+        '<div style="margin-top:6px;font-size:12px;color:var(--c-hint,#999)">最多 6 张；不传照片也可以，只记这天穿了它。</div></div>'
+      if (opts.sendToChat) h += '<label class="wd-toggle"><span>同时发到聊天给 ' + esc(roleName) + ' 看<small>默认只存档，不发出去</small></span><input type="checkbox" id="wd-t-send"' + (S.send ? ' checked' : '') + '></label>'
+      h += '<div class="wd-row" style="margin:14px 0 24px"><button class="wd-btn pri" type="button" data-t="confirm" style="flex:1;padding:12px"' + ((!it || preview || S.busy) ? ' disabled' : '') + '>' + (todayWear ? '追加照片，保持待洗' : '确定穿这条，存入已穿记录（默认待洗）') + '</button></div>'
+      q('#wd-t-body').innerHTML = h
+      if (it && it.photos[0]) wdGetPhoto(uid, it.photos[0].id).then(src => { const img = q('#wd-t-hero'); if (src && img) img.src = src })
+    }
+    const addFiles = list => { Array.from(list || []).forEach(f => { if (S.files.length < 6) S.files.push(f) }); render() }
+    q('#wd-t-lib').addEventListener('change', e => { addFiles(e.target.files); e.target.value = '' })
+    q('#wd-t-cam').addEventListener('change', e => { addFiles(e.target.files); e.target.value = '' })
+    q('#wd-t-back').addEventListener('click', () => window.closePage('wardrobe-today'))
+    q('#wd-t-body').addEventListener('change', e => { if (e.target.id === 'wd-t-send') S.send = e.target.checked })
+    q('#wd-t-body').addEventListener('click', async ev => {
+      const b = ev.target.closest('[data-t]')
+      if (!b) return
+      const a = b.dataset.t
+      if (a === 'lib') q('#wd-t-lib').click()
+      else if (a === 'cam') q('#wd-t-cam').click()
+      else if (a === 'rm') { S.files.splice(Number(b.dataset.i), 1); render() }
+      else if (a === 'ask') {
+        if (preview || !opts.askRolePick) return
+        const ok = await opts.askRolePick()
+        if (ok) window.closePage('wardrobe-today')
+      } else if (a === 'swap') {
+        data = await wdLoad(uid)
+        const wornToday = new Set(data.items.filter(i => i.wears.some(w => w.date === day)).map(i => i.id))
+        const el = eligible(data, day)
+        const ids = new Set(el.list.map(i => i.id))
+        const list = data.items.filter(i => i.status === 'ready' && !wornToday.has(i.id)).sort((x, y) => (ids.has(y.id) ? 1 : 0) - (ids.has(x.id) ? 1 : 0))
+        if (!list.length) { toast('库里现在没有“可穿”的，先去收回晾干的'); return }
+        const m = openModal('<div class="wd-modal-title">选一条（' + esc(el.rule) + '）</div>' + list.map(i => '<button class="wd-btn wd-field" type="button" data-sw="' + esc(i.id) + '" style="text-align:left">' + esc(i.name) + '　<small style="color:var(--c-hint,#999)">' + esc([i.color, i.material, i.fit, KINDS[i.kind]].filter(Boolean).join(' · ')) + (ids.has(i.id) ? '' : '　（不在今天的推荐里）') + '</small></button>').join(''))
+        m.modal.addEventListener('click', e => {
+          const x = e.target.closest('[data-sw]')
+          if (!x) return
+          S.chosen = x.dataset.sw
+          m.close()
+          render()
+        })
+      } else if (a === 'confirm') {
+        if (preview || S.busy) return
+        data = await wdLoad(uid)
+        const it = data.items.find(i => i.id === S.chosen)
+        if (!it) { toast('先选一条'); return }
+        if (it.status === 'drying' && !it.wears.some(w => w.date === day) && !(await confirmBox('这条还标着“晾干中”，确定穿它？', '确定穿'))) return
+        S.busy = true
+        render()
+        try {
+          const photos = []
+          const fulls = []
+          for (const f of S.files) {
+            const r = await processFile(f)
+            photos.push({ id: await wdSavePhoto(uid, r.full), thumb: r.thumb })
+            fulls.push(r.full)
+          }
+          await wdUpdate(uid, d => {
+            const x = d.items.find(i => i.id === it.id)
+            if (!x) return
+            const hit = x.wears.find(w => w.date === day)
+            if (hit) hit.photos = hit.photos.concat(photos)
+            else x.wears.push({ id: mkId('wear'), date: day, photos, createdAt: Date.now() })
+            x.status = 'laundry'
+            x.statusAt = Date.now()
+            const e = d.picks[day] = d.picks[day] || { pick: null, peek: null }
+            if (e.pick) { e.pick.worn = true; e.pick.wornItemId = it.id }
+          })
+          if (S.send && opts.sendToChat) {
+            try { await opts.sendToChat({ text: '今天穿这条：' + it.name, photos: fulls }) } catch (e2) { toast('存档成功，但发到聊天失败：' + (e2.message || e2)) }
+          }
+          toast('已存入已穿记录，状态：待洗')
+          window.closePage('wardrobe-today')
+        } catch (e3) {
+          S.busy = false
+          render()
+          toast('保存失败：' + (e3.message || e3))
+        }
+      }
+    })
+    window.openPage(page)
+    render()
+  }
+
   // ===== 聊天里的“小程序卡片”：点开才看到 =====
   async function userNameOf(uid) {
     const owner = await db.characters.get(uid)
@@ -1257,17 +1545,21 @@
     const day = dayOf(Date.now())
     const e = data.picks[day] || {}
     const lines = []
+    if (p.shareCycle && p.shareFertile && cycleStatus(data, day).fertileText && data.cycle.periods.length >= 2) lines.push(cycleStatus(data, day).fertileText + '。（只是日历法估算，不是避孕依据；她愿意让你知道是出于信任，怎么回应由你按和她的关系自己拿捏，不要追问、不要施压。）')
     if (p.shareCycle && data.cycle.periods.length) lines.push('今天的周期情况：' + cycleStatus(data, day).text + '（这是' + userName + '主动同意让你知道的，关心时自然带到，不要每句都提）。')
     const pkItem = e.pick && data.items.find(i => i.id === e.pick.itemId)
-    if (pkItem) lines.push('今天你已经替' + userName + '挑过一条内裤（卡片已发，她' + (e.pick.worn ? '已确认穿上了' : '还没确认穿') + '），不要再重复挑。')
+    if (pkItem) {
+      const swapped = e.pick.wornItemId && e.pick.wornItemId !== e.pick.itemId ? data.items.find(i => i.id === e.pick.wornItemId) : null
+      lines.push('今天你已经替' + userName + '挑过一条内裤（卡片已发，她' + (e.pick.worn ? (swapped ? '最后换成了另一条「' + swapped.name + '」穿上了' : '已确认穿上了') : '还没确认穿') + '），不要再重复挑。')
+    }
     let req = null
     let formatText = ''
-    if (opts.proactive && data.items.length) {
+    if ((opts.proactive || opts.force) && data.items.length) {
       const plan = window.ScheduleCtx && window.ScheduleCtx.hasPlanToday ? await window.ScheduleCtx.hasPlanToday() : { count: 0 }
       const el = eligible(data, day)
       const planDay = p.planDayPick && plan.count > 0
-      const canPick = !e.pick && (planDay || p.roleInitiate)
-      const required = !e.pick && planDay && el.list.length > 0
+      const canPick = !e.pick && (!!opts.force || planDay || p.roleInitiate)
+      const required = !e.pick && (!!opts.force || planDay) && el.list.length > 0
       const wornToday = data.items.some(i => i.wears.some(w => w.date === day))
       const canPeek = p.roleInitiate && !e.peek && !!(e.pick || wornToday)
       if (canPick && !el.list.length && planDay) lines.push('今天有课或日程，但内裤库里没有合适能穿的（' + el.rule + '）。可以自然地提一句让' + userName + '去收衣服或看看库存，不要编造。')
@@ -1275,7 +1567,7 @@
         req = { uid, day, items: el.list, required, canPick: canPick && el.list.length > 0, canPeek, charId: opts.charId ?? null }
         if (req.canPick) {
           formatText += '\n- "panty_pick"（' + (required ? '今天必须写这个字段' : '可选，没有想法就不要写这个字段') + '）：' + userName + '有一个只有你们俩知道的私密“内裤库”小程序。' +
-            (planDay ? '她今天有课或日程安排，' : '') + '你替她挑今天穿的那条，它会作为一张“点开才能看到”的小卡片先发给她——所以你的聊天文字里不要说出挑了哪一条的颜色款式，留给她点开看。格式：{"index":候选序号整数,"note":"一句话说挑它的理由，25字内，亲昵但不露骨"}。今天的规则：' + el.rule + '。候选（只能从这里选）：\n' +
+            (opts.force ? '她刚在小程序里请你替她挑，' : (planDay ? '她今天有课或日程安排，' : '')) + '你替她挑今天穿的那条，它会作为一张“点开才能看到”的小卡片先发给她——所以你的聊天文字里不要说出挑了哪一条的颜色款式，留给她点开看。格式：{"index":候选序号整数,"note":"一句话说挑它的理由，25字内，亲昵但不露骨"}。今天的规则：' + el.rule + '。候选（只能从这里选）：\n' +
             el.list.slice(0, 20).map((i, n) => '  ' + (n + 1) + '. ' + i.name + '｜' + [i.color, i.material, i.fit, KINDS[i.kind]].filter(Boolean).join('/')).join('\n')
         }
         if (canPeek) {
@@ -1347,8 +1639,11 @@
     cardText,
     openPickModal,
     openPeekModal,
+    openToday,
+    openItemModal,
+    shareContent,
     dayOf,
     // 方便调试 / 以后扩展
-    _internals: { cycleStatus, eligible, parseDates, groupPeriods, importPeriods, normalize, estCycleLen }
+    _internals: { cycleStatus, eligible, parseDates, groupPeriods, importPeriods, normalize, estCycleLen, fertileWindows }
   }
 })()
