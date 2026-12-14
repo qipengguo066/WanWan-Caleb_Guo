@@ -9123,17 +9123,35 @@ function renderPantyCard(data, msg, isSelf) {
 }
 
 // 从内裤库页面把消息发进某个角色的聊天（转发用）
+// 每一步失败都会带上步骤名，方便定位；查聊天用“取全部再过滤”（和本文件其他地方一致），不用复合索引
 window.wdSendToChat = async function(charId, content, extra) {
+  const step = async (label, fn) => {
+    try { return await fn() } catch (e) {
+      const err = new Error('[' + label + '] ' + ((e && (e.message || e.name)) || e))
+      err.cause = e
+      throw err
+    }
+  }
   const cid = Number(charId)
-  const chat = await db.chats.where('[ownerUid+charId]').equals([_wechatUid, cid]).first()
-  if (!chat) throw new Error('还没有和 TA 的聊天')
+  if (!Number.isFinite(cid)) throw new Error('角色编号无效')
+  const uid = _wechatUid
+  if (uid === null || uid === undefined || uid === '') throw new Error('还没有登录账号')
   if (window.isCallActiveWith?.(cid)) throw new Error('通话中，无法发送消息')
-  const msg = { chatId: chat.id, charId: cid, role: 'user', content, createdAt: Date.now() }
+  let chat = await step('查找聊天', async () => (await db.chats.toArray()).find(c => String(c.ownerUid) === String(uid) && Number(c.charId) === cid))
+  if (!chat) {
+    chat = await step('创建聊天', async () => {
+      const id = await db.chats.add({ charId: cid, ownerUid: uid, createdAt: Date.now(), unread: 0 })
+      return await db.chats.get(id)
+    })
+  }
+  const msg = { chatId: chat.id, charId: cid, role: 'user', content: String(content || ''), createdAt: Date.now() }
   if (extra && typeof extra === 'object') Object.assign(msg, extra)
-  const id = await addPrivateMessageIdempotently(msg)
-  clearPrivateReplyVersions(chat.id)
-  const cw = _getVisibleChatWindow('chat', chat.id)
-  if (cw) await refreshChat(cw, { scrollToBottom: true })
+  const id = await step('写入消息', () => addPrivateMessageIdempotently(msg))
+  try { clearPrivateReplyVersions(chat.id) } catch (_) {}
+  try {
+    const cw = _getVisibleChatWindow('chat', chat.id)
+    if (cw) await refreshChat(cw, { scrollToBottom: true })
+  } catch (_) {}
   return { chatId: chat.id, msgId: id }
 }
 
@@ -9147,9 +9165,13 @@ async function openPantyToday(chatPage, extra) {
   try { roleName = getWechatDisplayName(await getWechatDisplayCharacter(charId)) || 'TA' } catch (_) {}
   await window.WardrobeCtx.openToday(Object.assign({
     chatId, charId, roleName,
-    sendToChat: async ({ text, photos }) => {
+    // desc：文字描述，挂在第一张照片的“图片重点补充”上，让不识图的模型也知道发了什么；其余照片只标第几张，省 token
+    sendToChat: async ({ text, photos, desc }) => {
       if (text) await sendUserMsg(chatPage, text)
-      for (const ph of (photos || [])) await sendRealPhotoFromUrl(chatPage, ph, '')
+      const list = photos || []
+      for (let i = 0; i < list.length; i++) {
+        await sendRealPhotoFromUrl(chatPage, list[i], i === 0 ? (desc || '') : (desc ? '同一组的第 ' + (i + 1) + ' 张' : ''))
+      }
     },
     askRolePick: async () => {
       if (isAIReplyPending('chat', chatId)) { window.toast && window.toast('TA 正在回复中，等一下再试'); return false }

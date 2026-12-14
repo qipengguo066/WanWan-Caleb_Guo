@@ -13,8 +13,10 @@
   const WD_KEY = 'wardrobe_'
   const WD_PHOTO_KEY = 'wardrobePhoto_'
   const WD_DAY_START_HOUR = 5          // 凌晨 5 点前算前一天（和恋爱记一致）
-  const WD_FULL_MAX = 1024             // 大图最长边
-  const WD_THUMB_MAX = 200             // 缩略图最长边
+  const WD_FULL_MAX = 960              // 存档大图最长边（点开才读）
+  const WD_THUMB_MAX = 160             // 缩略图最长边（会跟着转发卡片一起存进消息，要小）
+  const WD_CHAT_MAX = 480              // 发进聊天的照片最长边：图片会按 token 计费，宁小勿大
+  const WD_CHAT_Q = 0.6
   const wdLocks = {}
 
   const KINDS = { daily: '日常', sleep: '安睡裤', period: '生理期专用' }
@@ -117,7 +119,7 @@
   }
   async function processFile(file) {
     const img = await loadImageFromFile(file)
-    return { full: resizeToDataURL(img, WD_FULL_MAX, 0.8), thumb: resizeToDataURL(img, WD_THUMB_MAX, 0.7), color: guessColorName(img) }
+    return { full: resizeToDataURL(img, WD_FULL_MAX, 0.75), thumb: resizeToDataURL(img, WD_THUMB_MAX, 0.7), chat: resizeToDataURL(img, WD_CHAT_MAX, WD_CHAT_Q), color: guessColorName(img) }
   }
 
   // ===== 数据读写 =====
@@ -175,7 +177,7 @@
       statusAt: Number(i.statusAt) || 0,
       photos: normPhotos(i.photos),
       wears: (Array.isArray(i.wears) ? i.wears : []).filter(w => w && isDay(w.date)).map(w => ({
-        id: w.id || mkId('wear'), date: w.date, photos: normPhotos(w.photos), createdAt: Number(w.createdAt) || Date.now()
+        id: w.id || mkId('wear'), date: w.date, photos: normPhotos(w.photos), desc: String(w.desc || '').trim().slice(0, 200), createdAt: Number(w.createdAt) || Date.now()
       })).sort((a, b) => b.date.localeCompare(a.date)),
       notes: normNotes(i.notes),
       createdAt: Number(i.createdAt) || Date.now()
@@ -499,7 +501,7 @@
       })
     })
   }
-  function textBox(title, placeholder, initial) {
+  function textBox(title, placeholder, initial, allowEmpty) {
     return new Promise(resolve => {
       const m = openModal('<div class="wd-modal-title">' + esc(title) + '</div><textarea class="input-field wd-field" rows="4" maxlength="300" placeholder="' + esc(placeholder || '') + '">' + esc(initial || '') + '</textarea><div class="wd-modal-actions"><button class="wd-btn" data-x="0" type="button">取消</button><button class="wd-btn pri" data-x="1" type="button">确定</button></div>')
       const ta = m.modal.querySelector('textarea')
@@ -511,7 +513,7 @@
         done = true
         const v = ta.value.trim()
         m.close()
-        resolve(b.dataset.x === '1' && v ? v : null)
+        resolve(b.dataset.x === '1' && (v || allowEmpty) ? v : null)
       })
     })
   }
@@ -659,6 +661,7 @@
         html += '<div class="wd-wear"><div class="wd-wear-head" data-act="open" data-id="' + esc(it.id) + '">' +
           (it.photos[0]?.thumb ? '<img src="' + esc(it.photos[0].thumb) + '" alt="">' : '') +
           '<span>' + esc(it.name) + '</span><span style="color:var(--c-hint,#999);font-size:12px">' + esc([it.color, it.fit].filter(Boolean).join(' · ')) + '</span></div>' +
+          (w.desc ? '<div style="font-size:13px;line-height:1.6;margin-bottom:6px">' + esc(w.desc) + '</div>' : '') +
           (w.photos.length ? '<div class="wd-thumbs">' + w.photos.map(p => '<img src="' + esc(p.thumb) + '" alt="" data-act="wearphoto" data-id="' + esc(it.id) + '" data-wear="' + esc(w.id) + '" data-photo="' + esc(p.id) + '">').join('') + '</div>'
             : '<div style="font-size:12px;color:var(--c-hint,#999)">只记了日期，没有照片</div>') + '</div>'
       })
@@ -968,6 +971,7 @@
       '<div class="wd-thumbs" id="wd-w-prev" style="margin:6px 0"></div>' +
       '<input type="file" accept="image/*" multiple id="wd-w-file" hidden><input type="file" accept="image/*" capture="environment" id="wd-w-cam" hidden>' +
       '<div style="display:flex;gap:8px"><button class="wd-btn" type="button" data-w="lib">选照片</button><button class="wd-btn" type="button" data-w="cam">拍一张</button></div>' +
+      '<div class="wd-form-row">文字描述（可不写）：给不能看图的模型看，转发/发送时会一起带上</div><textarea class="input-field wd-field" id="wd-w-desc" rows="2" maxlength="120" placeholder="比如：浅粉色棉质三角，有点起球"></textarea>' +
       '<label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:14px"><input type="checkbox" id="wd-w-laundry" checked> 同时标记为待洗（已穿）</label>' +
       '<div class="wd-modal-actions"><button class="wd-btn" type="button" data-w="cancel">取消</button><button class="wd-btn pri" type="button" data-w="save">保存</button></div>')
     const q = s => m.modal.querySelector(s)
@@ -995,12 +999,13 @@
             photos.push({ id: await wdSavePhoto(st.uid, r.full), thumb: r.thumb })
           }
           const laundry = q('#wd-w-laundry').checked
+          const desc = q('#wd-w-desc').value.trim()
           await wdUpdate(st.uid, d => {
             const it = d.items.find(i => i.id === item.id)
             if (!it) return
             const hit = it.wears.find(w => w.date === date)
-            if (hit) hit.photos = hit.photos.concat(photos)
-            else it.wears.push({ id: mkId('wear'), date, photos, createdAt: Date.now() })
+            if (hit) { hit.photos = hit.photos.concat(photos); if (desc) hit.desc = [hit.desc, desc].filter(Boolean).join('；').slice(0, 200) }
+            else it.wears.push({ id: mkId('wear'), date, photos, desc, createdAt: Date.now() })
             if (laundry && date === today && it.status === 'ready') { it.status = 'laundry'; it.statusAt = Date.now() }
           })
           m.close()
@@ -1079,7 +1084,8 @@
       '<div class="wd-sec"><span>已穿记录 · ' + it.wears.length + '</span></div>'
     if (!it.wears.length) html += '<div class="wd-box">还没有记录</div>'
     it.wears.forEach(w => {
-      html += '<div class="wd-wear"><div class="wd-wear-head"><span>' + esc(longDay(w.date)) + '</span><span style="flex:1"></span><button class="wd-btn danger" type="button" data-act="wear-del" data-wear="' + esc(w.id) + '" style="padding:3px 10px;font-size:12px">删除</button></div>' +
+      html += '<div class="wd-wear"><div class="wd-wear-head"><span>' + esc(longDay(w.date)) + '</span><span style="flex:1"></span><button class="wd-btn" type="button" data-act="wear-desc" data-wear="' + esc(w.id) + '" style="padding:3px 10px;font-size:12px">' + (w.desc ? '改描述' : '加描述') + '</button><button class="wd-btn danger" type="button" data-act="wear-del" data-wear="' + esc(w.id) + '" style="padding:3px 10px;font-size:12px">删除</button></div>' +
+        (w.desc ? '<div style="font-size:13px;line-height:1.6;margin-bottom:6px">' + esc(w.desc) + '</div>' : '') +
         (w.photos.length ? '<div class="wd-thumbs">' + w.photos.map(p => '<img src="' + esc(p.thumb) + '" alt="" data-act="wearphoto" data-wear="' + esc(w.id) + '" data-photo="' + esc(p.id) + '">').join('') + '</div>' : '<div style="font-size:12px;color:var(--c-hint,#999)">只记了日期，没有照片</div>') + '</div>'
     })
     html += '<div class="wd-sec"><span>备注 · ' + it.notes.length + '</span></div>' +
@@ -1136,6 +1142,15 @@
     } else if (act === 'wear-add') {
       const it = st.data.items.find(i => i.id === itemId)
       if (it) openWearForm(page, it, detail)
+    } else if (act === 'wear-desc') {
+      const cur = (st.data.items.find(i => i.id === itemId)?.wears.find(x => x.id === t.dataset.wear)?.desc) || ''
+      const v = await textBox('这天的文字描述', '给不能看图的模型看，比如：浅粉色棉质三角，有点起球', cur, true)
+      if (v === null) return
+      await wdUpdate(st.uid, d => {
+        const w = d.items.find(i => i.id === itemId)?.wears.find(x => x.id === t.dataset.wear)
+        if (w) w.desc = v.slice(0, 200)
+      })
+      rerender()
     } else if (act === 'wear-del') {
       if (!(await confirmBox('删除这天的记录和照片？', '删除'))) return
       const ids = []
@@ -1225,7 +1240,7 @@
         '· 只输出这条备注的正文，不要名字前缀、引号、标题、日期，也不要任何解释。\n' +
         '· 不要重复已有备注的说法，不要套话，不要总结升华。'
       const parts = ['【这条内裤】\n名字：' + it.name + '\n' + [it.color && '颜色：' + it.color, it.material && '材质：' + it.material, it.fit && '版型：' + it.fit, '类型：' + KINDS[it.kind], '当前状态：' + STATUS[it.status]].filter(Boolean).join('\n') +
-        '\n穿过 ' + it.wears.length + ' 次' + (it.wears.length ? '，最近几次：' + it.wears.slice(0, 5).map(w => w.date).join('、') : '')]
+        '\n穿过 ' + it.wears.length + ' 次' + (it.wears.length ? '，最近几次：' + it.wears.slice(0, 5).map(w => w.date + (w.desc ? '（' + w.desc + '）' : '')).join('、') : '')]
       if (data.prefs.shareCycle) parts.push('【' + userName + '今天的周期情况】' + cycleStatus(data, today).text)
       if (it.notes.length) {
         parts.push('【这条下已有的备注】（按时间先后）\n' + it.notes.map(n => {
@@ -1321,7 +1336,7 @@
     page.innerHTML = '<div class="page-header miss-header"><button class="header-back" id="wd-t-back" type="button"><i class="fa fa-angle-left"></i></button><span class="header-title">今日内裤</span><span style="width:34px"></span></div>' +
       '<div class="miss-body wd-body" id="wd-t-body"></div>' +
       '<input type="file" accept="image/*" multiple id="wd-t-lib" hidden><input type="file" accept="image/*" capture="environment" id="wd-t-cam" hidden>'
-    const S = { chosen: null, files: [], send: false, busy: false }
+    const S = { chosen: null, files: [], send: !!opts.sendToChat, desc: '', busy: false }
     const pk0 = data.picks[day]?.pick
     if (pk0 && data.items.some(i => i.id === pk0.itemId)) S.chosen = pk0.wornItemId && data.items.some(i => i.id === pk0.wornItemId) ? pk0.wornItemId : pk0.itemId
     else {
@@ -1356,8 +1371,9 @@
         (todayWear && todayWear.photos.length ? '<div style="margin-bottom:6px">今天已经存了 ' + todayWear.photos.length + ' 张：</div><div class="wd-thumbs" style="margin-bottom:8px">' + todayWear.photos.map(p => '<img src="' + esc(p.thumb) + '" alt="">').join('') + '</div>' : '') +
         (S.files.length ? '<div class="wd-thumbs" style="margin-bottom:8px">' + S.files.map((f, i) => '<span style="position:relative"><img alt="" src="' + URL.createObjectURL(f) + '"><a data-t="rm" data-i="' + i + '" style="position:absolute;top:2px;right:6px;color:#fff;background:rgba(0,0,0,.55);border-radius:50%;width:18px;height:18px;text-align:center;line-height:18px;font-size:12px">×</a></span>').join('') + '</div>' : '') +
         '<div class="wd-row" style="padding:0;gap:8px"><button class="wd-btn" type="button" data-t="lib">上传图库（可多选）</button><button class="wd-btn" type="button" data-t="cam">拍照</button></div>' +
-        '<div style="margin-top:6px;font-size:12px;color:var(--c-hint,#999)">最多 6 张；不传照片也可以，只记这天穿了它。</div></div>'
-      if (opts.sendToChat) h += '<label class="wd-toggle"><span>同时发到聊天给 ' + esc(roleName) + ' 看<small>默认只存档，不发出去</small></span><input type="checkbox" id="wd-t-send"' + (S.send ? ' checked' : '') + '></label>'
+        '<div style="margin-top:6px;font-size:12px;color:var(--c-hint,#999)">最多 6 张；不传照片也可以，只记这天穿了它。</div>' +
+        '<textarea class="input-field wd-field" id="wd-t-desc" rows="2" maxlength="120" placeholder="用一两句话描述今天的照片（给不能看图的模型看，会随照片一起发给 TA，也存进记录）">' + esc(S.desc) + '</textarea></div>'
+      if (opts.sendToChat) h += '<label class="wd-toggle"><span>同时发到聊天给 ' + esc(roleName) + ' 看<small>默认会发（照片已压缩得很小）；不想发就取消勾选，只存档</small></span><input type="checkbox" id="wd-t-send"' + (S.send ? ' checked' : '') + '></label>'
       h += '<div class="wd-row" style="margin:14px 0 24px"><button class="wd-btn pri" type="button" data-t="confirm" style="flex:1;padding:12px"' + ((!it || preview || S.busy) ? ' disabled' : '') + '>' + (todayWear ? '追加照片，保持待洗' : '确定穿这条，存入已穿记录（默认待洗）') + '</button></div>'
       q('#wd-t-body').innerHTML = h
       if (it && it.photos[0]) wdGetPhoto(uid, it.photos[0].id).then(src => { const img = q('#wd-t-hero'); if (src && img) img.src = src })
@@ -1367,6 +1383,7 @@
     q('#wd-t-cam').addEventListener('change', e => { addFiles(e.target.files); e.target.value = '' })
     q('#wd-t-back').addEventListener('click', () => window.closePage('wardrobe-today'))
     q('#wd-t-body').addEventListener('change', e => { if (e.target.id === 'wd-t-send') S.send = e.target.checked })
+    q('#wd-t-body').addEventListener('input', e => { if (e.target.id === 'wd-t-desc') S.desc = e.target.value })
     q('#wd-t-body').addEventListener('click', async ev => {
       const b = ev.target.closest('[data-t]')
       if (!b) return
@@ -1404,24 +1421,27 @@
         try {
           const photos = []
           const fulls = []
+          const descText = S.desc.trim()
           for (const f of S.files) {
             const r = await processFile(f)
             photos.push({ id: await wdSavePhoto(uid, r.full), thumb: r.thumb })
-            fulls.push(r.full)
+            fulls.push(r.chat)
           }
           await wdUpdate(uid, d => {
             const x = d.items.find(i => i.id === it.id)
             if (!x) return
             const hit = x.wears.find(w => w.date === day)
-            if (hit) hit.photos = hit.photos.concat(photos)
-            else x.wears.push({ id: mkId('wear'), date: day, photos, createdAt: Date.now() })
+            if (hit) { hit.photos = hit.photos.concat(photos); if (descText) hit.desc = [hit.desc, descText].filter(Boolean).join('；').slice(0, 200) }
+            else x.wears.push({ id: mkId('wear'), date: day, photos, desc: descText, createdAt: Date.now() })
             x.status = 'laundry'
             x.statusAt = Date.now()
             const e = d.picks[day] = d.picks[day] || { pick: null, peek: null }
             if (e.pick) { e.pick.worn = true; e.pick.wornItemId = it.id }
           })
           if (S.send && opts.sendToChat) {
-            try { await opts.sendToChat({ text: '今天穿这条：' + it.name, photos: fulls }) } catch (e2) { toast('存档成功，但发到聊天失败：' + (e2.message || e2)) }
+            const meta = [it.color, it.material, it.fit].filter(Boolean).join('/')
+            const text = '今天穿这条：【' + it.name + '】' + (meta ? '（' + meta + '）' : '') + (!fulls.length && descText ? '。' + descText : '')
+            try { await opts.sendToChat({ text, photos: fulls, desc: descText }) } catch (e2) { toast('存档成功，但发到聊天失败：' + (e2.message || e2)) }
           }
           toast('已存入已穿记录，状态：待洗')
           window.closePage('wardrobe-today')
@@ -1502,7 +1522,7 @@
       if (!f) return
       try {
         const img = await loadImageFromFile(f)
-        photo = resizeToDataURL(img, 800, 0.78)
+        photo = resizeToDataURL(img, WD_CHAT_MAX, WD_CHAT_Q)
         q('#wd-pk-box').innerHTML = '<img src="' + photo + '" alt="">'
       } catch (_) { toast('图片读取失败') }
     })
