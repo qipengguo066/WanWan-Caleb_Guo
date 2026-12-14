@@ -4301,7 +4301,7 @@ function buildPlusPanelHTML() {
               <div class="plus-icon"><i class="fa-solid fa-cart-shopping"></i></div><span>购物审批</span>
             </button>
             <button class="plus-item" data-type="panty-today">
-              <div class="plus-icon"><i class="fa-solid fa-shirt"></i></div><span>内裤库</span>
+              <div class="plus-icon"><i class="fa-solid fa-shirt"></i></div><span>内裤衣橱</span>
             </button>
           </div>
         </div>
@@ -6237,7 +6237,7 @@ function startPrivateAIReply(chatId, charId, options = {}) {
         if (_aiResult && _aiResult.userSchedule && window.ScheduleCtx && window.ScheduleCtx.applyUpdates) await window.ScheduleCtx.applyUpdates(_aiResult.userSchedule, { chatId, charId, source: 'chat' })
       } catch (e) { console.warn('[wechat] 登记用户日程失败', e) }
       await applyShopApprovalFromReply(chatId, _aiResult)
-      // 内裤库：角色这一轮挑的 / 想看状态的小程序卡片，排在文字消息前面
+      // 内裤衣橱：角色这一轮挑的 / 想看状态的小程序卡片，排在文字消息前面
       let pantyCards = []
       try {
         const preq = _pantyReqByChat.get(chatId)
@@ -6245,7 +6245,7 @@ function startPrivateAIReply(chatId, charId, options = {}) {
         if (preq && window.WardrobeCtx && window.WardrobeCtx.applyReply) {
           pantyCards = await window.WardrobeCtx.applyReply(preq, { panty_pick: _aiResult && _aiResult.pantyPick, panty_peek: _aiResult && _aiResult.pantyPeek })
         }
-      } catch (e) { console.warn('[wechat] 内裤库卡片生成失败', e) }
+      } catch (e) { console.warn('[wechat] 内裤衣橱卡片生成失败', e) }
       const pantyByLine = new Map(pantyCards.map(c => [c.content, c]))
       _activeReplyFailCount.delete(chatId)
       // 套话句式润色（文风守卫）：特殊消息行 [xx的语音：…] 等原样保留，只改命中的普通文字行，失败就用原文
@@ -6278,7 +6278,7 @@ function startPrivateAIReply(chatId, charId, options = {}) {
           content: lines[i], createdAt: base + i
         })
         const pcard = pantyByLine.get(lines[i])
-        const shownLine = pcard ? '[小程序] 内裤库' : lines[i]
+        const shownLine = pcard ? '[小程序] 内裤衣橱' : lines[i]
         if (pcard) {
           const updPanty = () => db.messages.update(id, { pantyInfo: pcard.info || '', pantyKind: pcard.kind })
           if (window.runWanWanDBIdempotentWrite) await window.runWanWanDBIdempotentWrite(updPanty)
@@ -6890,7 +6890,7 @@ async function runWechatActiveReplyCheck() {
 // 聊天或通话里登记的提醒会记下来源聊天，到点回到同一个聊天提醒；手动添加的用没有来源，挑最近聊过的私聊。
 // 只有应用开着（或开了“强力保活”）时才会触发；错过的当天提醒，回到应用后补发一次。
 let _userReminderChecking = false
-// 内裤库：本轮提示词里给了哪些候选，回复回来后按序号对上（一个聊天同时只有一轮回复在等）
+// 内裤衣橱：本轮提示词里给了哪些候选，回复回来后按序号对上（一个聊天同时只有一轮回复在等）
 const _pantyReqByChat = new Map()
 
 async function resolveReminderChat(r) {
@@ -8583,7 +8583,7 @@ async function buildChatSystem(char, loreCtx, charName, userName, userNick, stic
   const loreAfterBlock = loreSeg.after
     ? `# 【补充世界观设定】\n${loreSeg.after}\n\n---\n\n`
     : ''
-  // 内裤库与周期（要在拼 system 之前算好：输出格式里要用到 pantyFormatText）
+  // 内裤衣橱与周期（要在拼 system 之前算好：输出格式里要用到 pantyFormatText）
   let pantyFormatText = ''
   let pantyContextText = ''
   try {
@@ -8600,7 +8600,7 @@ async function buildChatSystem(char, loreCtx, charName, userName, userNick, stic
         if (pw.req && chatId != null) _pantyReqByChat.set(chatId, pw.req)
       }
     }
-  } catch (e) { console.warn('[wechat] 内裤库上下文失败', e) }
+  } catch (e) { console.warn('[wechat] 内裤衣橱上下文失败', e) }
     let system = buildSystemPart5(charName, userName, thoughtTemplate, pantyFormatText) +
     buildSystemBilingualPart(bilingualSettings) +
     buildSystemPart1(char, charName, loreSeg.middle, loreSeg.before) +
@@ -9088,19 +9088,19 @@ function renderShopApprovalCard(data, msg, isSelf) {
     </div>`
 }
 
-// ===== 内裤库小程序卡片（点开才看到）=====
+// ===== 内裤衣橱小程序卡片（点开才看到）=====
 function buildPantyFallbackText(data, msg) {
-  if (data && data.k === 'share') return `[她把内裤库里的一条分享给你：${data.nm || '一条内裤'}${data.mt ? '（' + data.mt + '）' : ''}]`
+  if (data && data.k === 'share') return `[她把内裤衣橱里的一条分享给你：${data.nm || '一条内裤'}${data.mt ? '（' + data.mt + '）' : ''}]`
   const opened = msg && msg.pantyOpened ? '，她已点开' : '，她还没点开'
-  if (data && data.k === 'peek') return `[你发出的内裤库小程序卡片：想看看她今天的状态${opened}（她怎么回应以后面的聊天消息为准）]`
-  return `[你发出的内裤库小程序卡片：${(msg && msg.pantyInfo) || '今日挑选'}${opened}]`
+  if (data && data.k === 'peek') return `[你发出的内裤衣橱小程序卡片：想看看她今天的状态${opened}（她怎么回应以后面的聊天消息为准）]`
+  return `[你发出的内裤衣橱小程序卡片：${(msg && msg.pantyInfo) || '今日挑选'}${opened}]`
 }
 
 function renderPantyCard(data, msg, isSelf) {
   if (data && data.k === 'share') {
     return `
     <div class="msg-card panty-card card-${isSelf ? 'self' : 'other'}" data-panty-msg="${msg.id}" onclick="wdOpenPantyCard(${msg.id})" style="width:224px;max-width:100%;border-radius:14px;overflow:hidden;cursor:pointer;background:var(--c-card,#fff);border:1px solid rgba(127,127,127,.22);text-align:left">
-      <div style="padding:8px 12px;font-size:12px;color:#8a8a8a;display:flex;gap:6px;align-items:center"><i class="fa-solid fa-shirt"></i><span>内裤库</span><span style="margin-left:auto">小程序</span></div>
+      <div style="padding:8px 12px;font-size:12px;color:#8a8a8a;display:flex;gap:6px;align-items:center"><i class="fa-solid fa-shirt"></i><span>内裤衣橱</span><span style="margin-left:auto">小程序</span></div>
       <div style="padding:10px 12px 12px;border-top:1px solid rgba(127,127,127,.15);display:flex;gap:10px;align-items:center">
         ${data.th ? `<img src="${wcEscHtml(data.th)}" alt="" style="width:56px;height:56px;border-radius:10px;object-fit:cover;flex:none">` : ''}
         <div style="min-width:0"><div style="font-size:15px;font-weight:600;color:var(--c-text,inherit);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${wcEscHtml(data.nm || '内裤')}</div><div style="font-size:12px;color:#8a8a8a;line-height:1.5">${wcEscHtml(data.mt || '')}</div></div>
@@ -9113,7 +9113,7 @@ function renderPantyCard(data, msg, isSelf) {
   const sub = peek ? (data.n || '') : (opened ? '已经看过了' : '点开才能看到～')
   return `
     <div class="msg-card panty-card card-${isSelf ? 'self' : 'other'}" data-panty-msg="${msg.id}" onclick="wdOpenPantyCard(${msg.id})" style="width:224px;max-width:100%;border-radius:14px;overflow:hidden;cursor:pointer;background:var(--c-card,#fff);border:1px solid rgba(127,127,127,.22);text-align:left">
-      <div style="padding:8px 12px;font-size:12px;color:#8a8a8a;display:flex;gap:6px;align-items:center"><i class="fa-solid fa-shirt"></i><span>内裤库</span><span style="margin-left:auto">小程序</span></div>
+      <div style="padding:8px 12px;font-size:12px;color:#8a8a8a;display:flex;gap:6px;align-items:center"><i class="fa-solid fa-shirt"></i><span>内裤衣橱</span><span style="margin-left:auto">小程序</span></div>
       <div style="padding:10px 12px 12px;border-top:1px solid rgba(127,127,127,.15)">
         <div style="font-size:15px;font-weight:600;margin-bottom:4px;color:var(--c-text,inherit)">${wcEscHtml(title)}</div>
         <div style="font-size:12px;color:#8a8a8a;line-height:1.5">${wcEscHtml(sub)}</div>
@@ -9122,12 +9122,13 @@ function renderPantyCard(data, msg, isSelf) {
     </div>`
 }
 
-// 从内裤库页面把消息发进某个角色的聊天（转发用）
+// 从内裤衣橱页面把消息发进某个角色的聊天（转发用）
 // 每一步失败都会带上步骤名，方便定位；查聊天用“取全部再过滤”（和本文件其他地方一致），不用复合索引
+window.WD_BRIDGE_BUILD = 'bridge-b4'
 window.wdSendToChat = async function(charId, content, extra) {
   const step = async (label, fn) => {
     try { return await fn() } catch (e) {
-      const err = new Error('[' + label + '] ' + ((e && (e.message || e.name)) || e))
+      const err = new Error('(' + window.WD_BRIDGE_BUILD + ')[' + label + '] ' + ((e && (e.message || e.name)) || e))
       err.cause = e
       throw err
     }
@@ -9157,8 +9158,8 @@ window.wdSendToChat = async function(charId, content, extra) {
 
 // 打开“今日内裤”小程序页（加号菜单 / 点角色发来的卡片都会来这里）
 async function openPantyToday(chatPage, extra) {
-  if (!window.WardrobeCtx) { window.toast && window.toast('内裤库还没加载：需要在页面里引入 wardrobe.js'); return }
-  if (!chatPage || chatPage.dataset.groupId) { window.toast && window.toast('只有私聊里能用内裤库'); return }
+  if (!window.WardrobeCtx) { window.toast && window.toast('内裤衣橱还没加载：需要在页面里引入 wardrobe.js'); return }
+  if (!chatPage || chatPage.dataset.groupId) { window.toast && window.toast('只有私聊里能用内裤衣橱'); return }
   const chatId = parseInt(chatPage.dataset.chatId)
   const charId = parseInt(chatPage.dataset.charId)
   let roleName = 'TA'
@@ -9178,7 +9179,7 @@ async function openPantyToday(chatPage, extra) {
       if (window.isCallActiveWith?.(charId)) { window.toast && window.toast('通话中，等挂了再说'); return false }
       const started = startPrivateAIReply(chatId, charId, {
         idleTriggerMode: 'reminder', idleMinutes: 1, forcePanty: true,
-        reminderItems: [{ text: '她刚在内裤库里请你替她挑今天要穿的内裤，现在就挑（卡片会单独发出，聊天文字里不要说挑了哪条）', time: '', lateMinutes: 0 }]
+        reminderItems: [{ text: '她刚在内裤衣橱里请你替她挑今天要穿的内裤，现在就挑（卡片会单独发出，聊天文字里不要说挑了哪条）', time: '', lateMinutes: 0 }]
       })
       if (!started) { window.toast && window.toast('现在没法发起，稍后再试'); return false }
       window.toast && window.toast('已经请 TA 去挑了，等卡片发来')
@@ -9190,7 +9191,7 @@ window.wdOpenToday = function(chatPage) { return openPantyToday(chatPage) }
 
 window.wdOpenPantyCard = async function(msgId) {
   try {
-    if (!window.WardrobeCtx) { window.toast && window.toast('内裤库还没加载：需要在页面里引入 wardrobe.js'); return }
+    if (!window.WardrobeCtx) { window.toast && window.toast('内裤衣橱还没加载：需要在页面里引入 wardrobe.js'); return }
     const msg = await db.messages.get(Number(msgId))
     if (!msg) return
     const parsed = parseMsgType(msg.content || '')
@@ -9223,7 +9224,7 @@ window.wdOpenPantyCard = async function(msgId) {
       await openPantyToday(cw0, { day: d.d, onOpened: markOpened })
     }
   } catch (e) {
-    console.warn('[wechat] 打开内裤库卡片失败', e)
+    console.warn('[wechat] 打开内裤衣橱卡片失败', e)
     window.toast && window.toast('打开失败：' + (e && e.message || e))
   }
 }
@@ -20289,9 +20290,15 @@ async function callFishTTS(text, voiceId) {
 
 // 角色在文字里用【中文语气】标语气；Fish 朗读前换成 [中文语气]（S2.1 的标签语法，不会被读出来），Minimax 不支持就直接去掉
 function prepareTTSText(text, provider) {
-  const s = String(text || '')
-  if (provider === 'fish') return s.replace(/【([^】\n]{1,30})】/g, '[$1]')
-  return s.replace(/【[^】\n]{0,30}】/g, '').replace(/[ \t]{2,}/g, ' ').trim()
+  let s = String(text || '')
+  // 标签长度上限放宽到 120 字：模型常把标签写得很长（带逗号的场景描写），超过旧上限就不会被转换，
+  // 整段标签文字会被当成正文读出来
+  if (provider === 'fish') {
+    s = s.replace(/【([^】\n]{1,120})】/g, '[$1]')
+    // 兜底：落单、没配对的 【 或 】 直接去掉，避免被读出来
+    return s.replace(/[【】]/g, '').trim()
+  }
+  return s.replace(/【[^】\n]{0,120}】/g, '').replace(/[【】]/g, '').replace(/[ \t]{2,}/g, ' ').trim()
 }
 
 // ===== 语音持久缓存 =====
@@ -20621,7 +20628,7 @@ async function getTTSTagHint(kind, charName) {
   const rules = `- 标签用中文短语，2-10 个字，可参考：${TTS_TAG_EXAMPLES}。
 - 想要听得出区别，就写得具体一点，按当时的情绪选：${TTS_TAG_EMOTION_HINTS}。
 - 标签放在要影响的那句话前面；每句最多 1 个，整段话总共不超过 3 个，不要连续堆叠，没有明显语气变化就不写。
-- 只用【】，不要用其他括号；标签里只写语气或情绪，不要写动作描写或长句。
+- 只用【】，不要用其他括号；标签里只写语气或情绪，总长不超过 15 个字，不要写环境、场景、动作描写或长句。
 - 标签只写在原文语言的部分，译文里不要写标签。`
   if (kind === 'chat') {
     return `# 【语音消息的语气标签】
