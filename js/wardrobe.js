@@ -1,4 +1,4 @@
-// wardrobe.js - 内裤库（wardrobe）
+// wardrobe.js - 内裤衣橱（wardrobe）
 // 入口：window.showWardrobePage()      对外接口：window.WardrobeCtx
 // 依赖：db.js, main.js (openPage/closePage/toast)；AI 回复/识别需要 window.callAI
 // 数据（db.config）：
@@ -10,6 +10,7 @@
 // cycle = { periods:[{start,end|null}], periodLen, cycleLen, syncedAt }
 (function() {
   'use strict'
+  const WD_BUILD = 'wd-b4'              // 版本标记：用来确认网页跑的是不是最新文件（见“周期 · 设置”页底部）
   const WD_KEY = 'wardrobe_'
   const WD_PHOTO_KEY = 'wardrobePhoto_'
   const WD_DAY_START_HOUR = 5          // 凌晨 5 点前算前一天（和恋爱记一致）
@@ -563,7 +564,7 @@
     page.className = 'full-page miss-page wd-page'
     page.innerHTML = '<div class="page-header miss-header">' +
       '<button class="header-back" id="wd-back" type="button"><i class="fa fa-angle-left"></i></button>' +
-      '<span class="header-title">内裤库</span>' +
+      '<span class="header-title">内裤衣橱</span>' +
       '<button class="wd-head-btn" id="wd-add" type="button" aria-label="新增"><i class="fa-solid fa-plus"></i></button>' +
       '</div>' +
       '<div class="wd-tabs">' +
@@ -729,14 +730,15 @@
       '<div class="wd-num">周期一般 <input type="number" min="20" max="45" data-num="cycleLen" value="' + c.cycleLen + '"> 天（记满 2 次以上会自动按实际推算）</div>' +
       '<div class="wd-num">量大期（只穿安睡裤）是前 <input type="number" min="0" max="7" data-num="heavyDays" value="' + p.heavyDays + '"> 天，填 0 表示没有</div>'
     html += '<div class="wd-sec"><span>角色相关</span></div>' +
-      tg('enabled', '让角色参与挑选', '关掉后，角色看不到内裤库，也不会弹卡片') +
+      tg('enabled', '让角色参与挑选', '关掉后，角色看不到内裤衣橱，也不会弹卡片') +
       tg('shareCycle', '让角色知道我的周期', '聊天里角色会知道今天是经期第几天') +
       tg('shareFertile', '也让角色知道预测的受孕窗口', '默认关闭；需要先打开上一项') +
       tg('planDayPick', '有课或日程的日子，TA 的第一条主动消息带今日挑选', '点开卡片才能看到挑了哪条') +
       tg('roleInitiate', '没课的日子，TA 也可以自己决定要不要弹', '比如期末周想看看你今天的状态；每天最多一次')
     html += '<div class="wd-sec"><span>预览</span></div>' +
-      '<div class="wd-box">角色发来的卡片要等到“主动消息”才会出现。想先看看长什么样，点下面预览：会显示聊天里的卡片样子，并打开今日页面（预览不会保存任何东西）。聊天里点加号 → 内裤库，也可以随时打开今日页面。</div>' +
-      '<div class="wd-row"><button class="wd-btn pri" type="button" data-act="preview">预览卡片和今日页面</button></div>'
+      '<div class="wd-box">角色发来的卡片要等到“主动消息”才会出现。想先看看长什么样，点下面预览：会显示聊天里的卡片样子，并打开今日页面（预览不会保存任何东西）。聊天里点加号 → 内裤衣橱，也可以随时打开今日页面。</div>' +
+      '<div class="wd-row"><button class="wd-btn pri" type="button" data-act="preview">预览卡片和今日页面</button></div>' +
+      '<div class="wd-box" style="margin-top:14px;font-size:12px">版本：wardrobe ' + WD_BUILD + ' ｜ 转发桥 ' + (window.WD_BRIDGE_BUILD || '未加载（wechat.js 可能没更新）') + '</div>'
     page.querySelector('#wd-body').innerHTML = html
   }
 
@@ -760,7 +762,7 @@
       renderStock(page)
     } else if (act === 'role') {
       if (!st.friends.length) { toast('还没有好友可以选'); return }
-      const m = openModal('<div class="wd-modal-title">和谁一起用内裤库</div>' + st.friends.map(f => '<button class="wd-btn wd-field" type="button" data-role="' + esc(f.id) + '">' + esc(f.name) + '</button>').join(''))
+      const m = openModal('<div class="wd-modal-title">和谁一起用内裤衣橱</div>' + st.friends.map(f => '<button class="wd-btn wd-field" type="button" data-role="' + esc(f.id) + '">' + esc(f.name) + '</button>').join(''))
       m.modal.addEventListener('click', async e => {
         const b = e.target.closest('[data-role]')
         if (!b) return
@@ -954,7 +956,7 @@
           await refresh(page)
           const dt = document.getElementById('wardrobe-detail')
           if (dt && dt._render) dt._render()
-          toast(isEdit ? '已保存' : '已加入内裤库')
+          toast(isEdit ? '已保存' : '已加入内裤衣橱')
         } catch (e) { toast('保存失败：' + (e.message || e)); b.disabled = false }
       }
     })
@@ -1137,7 +1139,7 @@
         if (!b) return
         const f = st.friends.find(x => String(x.id) === b.dataset.to)
         m.close()
-        try { await window.wdSendToChat(f.id, shareContent(it)); toast('已转发给 ' + f.name) } catch (err) { toast('转发失败：' + (err.message || err)) }
+        try { await window.wdSendToChat(f.id, shareContent(it)); toast('已转发给 ' + f.name) } catch (err) { toast('转发失败（' + WD_BUILD + '）：' + (err.message || err)) }
       })
     } else if (act === 'wear-add') {
       const it = st.data.items.find(i => i.id === itemId)
@@ -1233,7 +1235,7 @@
       const nameOf = n => (n.fromType === 'role' ? friendName : userName)
       const today = dayOf(Date.now())
       const system = '现在你就是「' + friendName + '」这个人' + (char.role ? '，' + String(char.role).trim() : '') + '。这是你的设定：\n' + (persona || '暂无额外设定。') + '\n\n' +
-        '你和「' + userName + '」共用一个私密的“内裤库”小程序，里面记着' + userName + '每条内裤的信息、穿过的日子和照片，每条下面可以留备注，你们双方都可以评论、互相回复。现在你要在其中一条下面留一条备注。要求：\n' +
+        '你和「' + userName + '」共用一个私密的“内裤衣橱”小程序，里面记着' + userName + '每条内裤的信息、穿过的日子和照片，每条下面可以留备注，你们双方都可以评论、互相回复。现在你要在其中一条下面留一条备注。要求：\n' +
         '· 用「我」的口吻，像平时和' + userName + '说话那样，自然、简短，一两句话，最多 80 字。\n' +
         '· 这是你们之间私密亲昵的小空间，语气按你们平时的关系来，但保持克制得体，不要露骨，不要色情描写。\n' +
         '· 你看不到照片，只知道下面的文字信息和穿过的日期；没提到的细节不要编。\n' +
@@ -1297,12 +1299,12 @@
     const it = data && data.items.find(i => i.id === opts.itemId)
     const snap = opts.snapshot || {}
     const src = it && it.photos[0] ? ((await wdGetPhoto(uid, it.photos[0].id)) || it.photos[0].thumb) : (snap.th || '')
-    const m = openModal('<div class="wd-modal-title">内裤库</div>' +
+    const m = openModal('<div class="wd-modal-title">内裤衣橱</div>' +
       '<div class="wd-hero" style="margin:6px 0;max-height:46vh">' + (src ? '<img src="' + esc(src) + '" alt="">' : '<i class="fa-regular fa-image"></i>') + '</div>' +
       '<div class="wd-pick-name">' + esc(it ? it.name : (snap.nm || '内裤')) + '</div>' +
       '<div class="wd-pick-meta">' + esc(it ? [it.color, it.material, it.fit, KINDS[it.kind]].filter(Boolean).join(' · ') : (snap.mt || '')) +
       (it ? '<br>状态：' + STATUS[it.status] + '，穿过 ' + it.wears.length + ' 次' : '<br>这条已经不在库里了（只剩分享时的信息）') + '</div>' +
-      '<div class="wd-modal-actions"><button class="wd-btn" type="button" data-p="close">关闭</button>' + (it ? '<button class="wd-btn pri" type="button" data-p="lib">去内裤库</button>' : '') + '</div>')
+      '<div class="wd-modal-actions"><button class="wd-btn" type="button" data-p="close">关闭</button>' + (it ? '<button class="wd-btn pri" type="button" data-p="lib">去内裤衣橱</button>' : '') + '</div>')
     m.modal.addEventListener('click', ev => {
       const b = ev.target.closest('[data-p]')
       if (!b) return
@@ -1315,7 +1317,7 @@
   function mockCardHTML(kind) {
     const peek = kind === 'peek'
     return '<div class="msg-card panty-card" style="width:224px;max-width:100%;border-radius:14px;overflow:hidden;background:var(--c-card,#fff);border:1px solid rgba(127,127,127,.22);text-align:left">' +
-      '<div style="padding:8px 12px;font-size:12px;color:#8a8a8a;display:flex;gap:6px;align-items:center"><i class="fa-solid fa-shirt"></i><span>内裤库</span><span style="margin-left:auto">小程序</span></div>' +
+      '<div style="padding:8px 12px;font-size:12px;color:#8a8a8a;display:flex;gap:6px;align-items:center"><i class="fa-solid fa-shirt"></i><span>内裤衣橱</span><span style="margin-left:auto">小程序</span></div>' +
       '<div style="padding:10px 12px 12px;border-top:1px solid rgba(127,127,127,.15)"><div style="font-size:15px;font-weight:600;margin-bottom:4px">' + (peek ? '想看看你今天的状态' : '今日挑选') + '</div>' +
       '<div style="font-size:12px;color:#8a8a8a;line-height:1.5">' + (peek ? '今天忙吗？' : '点开才能看到～') + '</div>' +
       '<div style="margin-top:8px;font-size:12px;color:var(--c-accent,#07c160)">点开 ›</div></div></div>'
@@ -1482,7 +1484,7 @@
       '<div class="wd-pick-name">' + esc(it.name) + '</div><div class="wd-pick-meta">' + esc(meta) +
       (it.status !== 'ready' ? '<br><span style="color:var(--c-red,#e5484d)">现在标着“' + STATUS[it.status] + '”，穿之前先确认干了</span>' : '') + '</div>' +
       (e.note ? '<div class="wd-pick-say">' + esc(e.note) + '</div>' : '') +
-      '<div class="wd-modal-actions"><button class="wd-btn" type="button" data-p="close">关闭</button><button class="wd-btn" type="button" data-p="lib">去内裤库</button>' +
+      '<div class="wd-modal-actions"><button class="wd-btn" type="button" data-p="close">关闭</button><button class="wd-btn" type="button" data-p="lib">去内裤衣橱</button>' +
       (e.worn ? '<button class="wd-btn" type="button" disabled>已记为穿了</button>' : '<button class="wd-btn pri" type="button" data-p="wear">今天穿这条</button>') + '</div>')
     m.modal.addEventListener('click', async ev => {
       const b = ev.target.closest('[data-p]')
@@ -1582,11 +1584,11 @@
       const required = !e.pick && (!!opts.force || planDay) && el.list.length > 0
       const wornToday = data.items.some(i => i.wears.some(w => w.date === day))
       const canPeek = p.roleInitiate && !e.peek && !!(e.pick || wornToday)
-      if (canPick && !el.list.length && planDay) lines.push('今天有课或日程，但内裤库里没有合适能穿的（' + el.rule + '）。可以自然地提一句让' + userName + '去收衣服或看看库存，不要编造。')
+      if (canPick && !el.list.length && planDay) lines.push('今天有课或日程，但内裤衣橱里没有合适能穿的（' + el.rule + '）。可以自然地提一句让' + userName + '去收衣服或看看库存，不要编造。')
       if ((canPick && el.list.length) || canPeek) {
         req = { uid, day, items: el.list, required, canPick: canPick && el.list.length > 0, canPeek, charId: opts.charId ?? null }
         if (req.canPick) {
-          formatText += '\n- "panty_pick"（' + (required ? '今天必须写这个字段' : '可选，没有想法就不要写这个字段') + '）：' + userName + '有一个只有你们俩知道的私密“内裤库”小程序。' +
+          formatText += '\n- "panty_pick"（' + (required ? '今天必须写这个字段' : '可选，没有想法就不要写这个字段') + '）：' + userName + '有一个只有你们俩知道的私密“内裤衣橱”小程序。' +
             (opts.force ? '她刚在小程序里请你替她挑，' : (planDay ? '她今天有课或日程安排，' : '')) + '你替她挑今天穿的那条，它会作为一张“点开才能看到”的小卡片先发给她——所以你的聊天文字里不要说出挑了哪一条的颜色款式，留给她点开看。格式：{"index":候选序号整数,"note":"一句话说挑它的理由，25字内，亲昵但不露骨"}。今天的规则：' + el.rule + '。候选（只能从这里选）：\n' +
             el.list.slice(0, 20).map((i, n) => '  ' + (n + 1) + '. ' + i.name + '｜' + [i.color, i.material, i.fit, KINDS[i.kind]].filter(Boolean).join('/')).join('\n')
         }
@@ -1597,7 +1599,7 @@
     }
     if (!lines.length && !req) return null
     return {
-      contextText: '【内裤库与周期（私密）】\n' + lines.map(l => '- ' + l).join('\n'),
+      contextText: '【内裤衣橱与周期（私密）】\n' + lines.map(l => '- ' + l).join('\n'),
       formatText,
       req
     }
@@ -1654,6 +1656,7 @@
 
   window.WardrobeCtx = {
     open: () => window.showWardrobePage(),
+    build: WD_BUILD,
     promptFor,
     applyReply,
     cardText,

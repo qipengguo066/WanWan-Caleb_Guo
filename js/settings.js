@@ -196,7 +196,7 @@ function buildScheduleSection() {
     '</div>' +
     '<div class="list-row clickable" id="row-wardrobe">' +
       '<div class="row-icon-box"><i class="fa-solid fa-shirt"></i></div>' +
-      '<div class="row-body"><div class="row-label">内裤库</div></div>' +
+      '<div class="row-body"><div class="row-label">内裤衣橱</div></div>' +
       '<span class="row-value">库存 · 周期</span>' +
       '<i class="fa fa-angle-right row-chevron"></i>' +
     '</div>' +
@@ -782,7 +782,7 @@ window.ScheduleCtx = {
   applyUpdates: function(upd, ctx) { return schedApplyUpdates(upd, (ctx && ctx.source) || 'chat', ctx) },
   // 到点主动提醒：返回“现在该提醒”的事项（wechat.js 定时巡检调用）
   // 条件：没完成、还没主动提醒过、日期是今天、时间已到（没写时间的按 09:00）
-  // 今天有没有课或日程（内裤库用：有课/日程的日子，角色第一条主动消息带今日挑选）
+  // 今天有没有课或日程（内裤衣橱用：有课/日程的日子，角色第一条主动消息带今日挑选）
   // 没被“取消”的课 + 今天还没完成的提醒；用户关了“让角色知道课表”就当没有
   hasPlanToday: async function() {
     try {
@@ -4699,7 +4699,7 @@ async function loadSettingsValues(page) {
   var wardrobeRow = page.querySelector('#row-wardrobe')
   if (wardrobeRow) wardrobeRow.addEventListener('click', function() {
     if (window.showWardrobePage) window.showWardrobePage()
-    else window.toast('内裤库还没加载：需要在页面里引入 wardrobe.js')
+    else window.toast('内裤衣橱还没加载：需要在页面里引入 wardrobe.js')
   })
   page.querySelector('#row-image-gen-config').addEventListener('click', openImageGenConfigPage)
   page.querySelector('#row-font').addEventListener('click', openFontPage)
