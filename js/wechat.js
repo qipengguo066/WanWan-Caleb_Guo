@@ -6211,7 +6211,8 @@ function startPrivateAIReply(chatId, charId, options = {}) {
         idleMinutes: options.idleMinutes,
         reminderItems: options.reminderItems,
         forcePanty: options.forcePanty,
-        impulseHint: options.impulseHint,
+               impulseHint: options.impulseHint,
+        afterMeeting: options.afterMeeting === true,
         allowMcp: options.allowMcp === true
       })
       let { thought, status, reply } = _aiResult
@@ -6847,7 +6848,14 @@ async function runWechatActiveReplyCheck() {
       const lastMessage = await db.messages.where('chatId').equals(chat.id).last()
       if (!lastMessage) continue
       if (lastMessage.role !== 'assistant' && lastMessage.role !== 'user') continue
-      const idleMs = Date.now() - (Number(lastMessage.createdAt) || 0)
+      // 见面在最后一条线上消息之后结束：空闲时间从见面结束算起
+      let lastActiveAt = Number(lastMessage.createdAt) || 0
+      let afterMeeting = false
+      if (typeof window.getLastMeetingInfo === 'function') {
+        const meet = await window.getLastMeetingInfo(_wechatUid, chat.id, chat.charId)
+        if (meet && !meet.ongoing && meet.endedAt > lastActiveAt) { lastActiveAt = meet.endedAt; afterMeeting = true }
+      }
+      const idleMs = Date.now() - lastActiveAt
       if (!Number.isFinite(idleMs)) continue
       // 角色日程：他正在忙（上班/执飞…）就不打扰；到了预计结束时间还没报平安，就提前触发一次
       const sched = await getCharScheduleState(chat.id)
@@ -6870,15 +6878,16 @@ async function runWechatActiveReplyCheck() {
         scheduleDue.notifiedAt = Date.now()
         await charScheduleSave(sched.data)
       }
-      const triggerMode = lastMessage.role === 'assistant' ? 'followup' : 'auto_reply'
-      const impulseHint = (!scheduleDue && triggerMode === 'followup')
+      const triggerMode = (afterMeeting || lastMessage.role === 'assistant') ? 'followup' : 'auto_reply'
+      const impulseHint = (!scheduleDue && !afterMeeting && triggerMode === 'followup')
         ? await buildActiveReplyImpulse(chat.id, idleMs)
         : ''
       startPrivateAIReply(chat.id, chat.charId, {
         idleTriggerMode: triggerMode,
         idleMinutes: Math.max(1, Math.floor(idleMs / 60000)),
         impulseHint,
-        scheduleDueId: scheduleDue ? scheduleDue.id : ''
+       scheduleDueId: scheduleDue ? scheduleDue.id : '',
+        afterMeeting
       })
     } catch (err) {
       console.warn('[wechat] 主动回复巡检失败:', err)
@@ -7696,6 +7705,33 @@ function buildWechatRoundTimeline(roundUnits, options = {}) {
     if (unit.kind !== 'offline-round') return
     const session = unit.session
     if (!session || !session.messages?.length) return
+    // 最近一场已总结的见面（24 小时内）：保留最后 3 轮原文 + 现实起止时间
+    const sessionEndedAt = session.endedAt || session.endAt || 0
+    if (collapseSummarizedOffline && session.ended && session.summarized
+      && index === units.map(u => u.kind).lastIndexOf('offline-round')
+      && Date.now() - sessionEndedAt < 24 * 3600 * 1000) {
+      const fmt = ts => { const x = new Date(ts); const p = n => String(n).padStart(2, '0'); return `${x.getMonth() + 1}月${x.getDate()}日 ${p(x.getHours())}:${p(x.getMinutes())}` }
+      const msgs = session.messages
+      const userIdx = msgs.map((m, i) => (m.role === 'assistant' ? -1 : i)).filter(i => i >= 0)
+      const from = userIdx.length > 3 ? userIdx[userIdx.length - 3] : 0
+      result.push({
+        kind: 'offline',
+        time: session.startAt || 0,
+        role: 'user',
+        content: `（之后你们线下见面了一次，现实时间从${fmt(session.startAt)}到${fmt(sessionEndedAt)}。这次见面已经结束，前面的经过已总结进你的长期记忆；下面只保留见面最后几轮的线下对话，方便你接上结束时的话题。）`
+      })
+      msgs.slice(from).forEach(message => {
+        const content = formatWechatOfflineMessage(message)
+        if (content) result.push({ kind: 'offline', time: message.createdAt || 0, role: message.role === 'assistant' ? 'assistant' : 'user', content })
+      })
+      result.push({
+        kind: 'offline',
+        time: sessionEndedAt,
+        role: 'user',
+        content: `（以上线下见面已在现实时间${fmt(sessionEndedAt)}结束，之后你们回到微信聊天。线下对话里提到的时间安排（比如"七点出发""马上到"）只是见面时的剧情；回到微信后请以现实时间为准，按见面结束后已经过去的时间自然推进（比如已经出发、已经到了），不要回到线下台词里的时间点，也不要把已经发生的事说成刚要发生。）`
+      })
+      return
+    }
     if (collapseSummarizedOffline && session.ended && session.summarized) {
       const d = new Date(session.startAt || session.endAt || Date.now())
       result.push({
@@ -7931,6 +7967,7 @@ function buildWechatOfflineSessions(rows) {
       summarized: messages.some(m => m.meetSummaryStatus === 'summarized'),
       startAt: messages[0]?.createdAt || 0,
       endAt: Math.max(...messages.map(m => m.createdAt || 0)),
+      endedAt: Math.max(0, ...messages.map(m => Number(m.endedAt) || 0)),
       messages
     }
   }).sort((a, b) => (a.startAt || 0) - (b.startAt || 0))
@@ -8531,6 +8568,21 @@ async function getPrivateReplyIdleContext(chatId, options = {}) {
     return { enabled: false, mode: '', idleMinutes: 0, lastAssistantMessageCreatedAt: 0 }
   }
   const createdAt = Number(lastMessage.createdAt) || 0
+  // 线下见面在最后一条线上消息之后结束：不是"对方没回复"，而是刚见完面
+  try {
+    const chatRow = await db.chats.get(Number(chatId))
+    const meet = chatRow && typeof window.getLastMeetingInfo === 'function'
+      ? await window.getLastMeetingInfo(_wechatUid, chatRow.id, chatRow.charId) : null
+    if (meet && !meet.ongoing && meet.endedAt > createdAt) {
+      return {
+        enabled: true,
+        mode: 'followup',
+        afterMeeting: true,
+        idleMinutes: Math.max(1, Math.floor((Date.now() - meet.endedAt) / 60000)),
+        lastAssistantMessageCreatedAt: 0
+      }
+    }
+  } catch (_) {}
   const idleMinutes = Math.max(1, Math.floor((Date.now() - createdAt) / 60000))
   return {
     enabled: true,
@@ -8630,7 +8682,18 @@ async function buildChatSystem(char, loreCtx, charName, userName, userNick, stic
   return system
 }
 
+function buildSystemAfterMeetingPart(ctx) {
+  const mins = Math.max(1, parseInt(ctx?.idleMinutes, 10) || 1)
+  const agoText = mins < 60 ? `${mins} 分钟` : formatWechatInteractionGap(mins * 60000)
+  return `# 【见面结束后的回复规则】
+
+当前情景：你们刚刚结束线下见面，已经回到微信聊天，见面结束至今约 ${agoText}。对方还没有在微信上发来新消息，这不是"对方没回你"，也没有冷场：你们刚刚还在一起。
+
+你这次需要主动发至少一条微信消息，像真人分开后自然联系对方：可以接上线下见面最后聊到的话题，或报个平安、说说分开后到现在的状态（比如已经到了、在路上、刚到家），也可以表达不舍或惦记。必须以见面结束的现实时间为准，按已经过去的时间自然推进，不要回到线下台词里的时间点。不要说"好几天没联系""你怎么才看到消息"这类话，也不要解释这条消息为什么会出现。`
+}
+
 function buildSystemFollowupPart(followupContext) {
+  if (followupContext?.afterMeeting) return buildSystemAfterMeetingPart(followupContext)
   const idleMinutes = Math.max(1, parseInt(followupContext?.idleMinutes, 10) || 1)
   const elapsedText = idleMinutes >= 20 ? '一段时间' : `${idleMinutes} 分钟`
   return `# 【继续追发规则】
