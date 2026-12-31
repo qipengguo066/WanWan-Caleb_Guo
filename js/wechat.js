@@ -22228,6 +22228,8 @@ function bindCallEvents(page, type) {
     }
   }
   page.querySelector('#btn-call-minimize')?.addEventListener('click', () => minimizeCall())
+    bindCallBubbleActions(page)
+  raiseCallPage(page)
   // 点通话页任意位置（包括点输入框）都先解锁一次音频，这样回车发送后也能自动朗读
   page.addEventListener('touchend', unlockCallAudioPlayback, { passive: true })
   page.addEventListener('click', unlockCallAudioPlayback)
@@ -22320,7 +22322,175 @@ async function handleCallReply(page) {
   }
   await sendCallAIRequest(page)
 }
+// ===== 通话：页面置顶 =====
+function raiseCallPage(page) {
+  if (!page) return
+  let top = 449
+  Array.from(document.getElementById('app')?.children || []).forEach(el => {
+    if (el === page || el.id === 'msg-menu') return
+    const z = parseInt(getComputedStyle(el).zIndex, 10)
+    if (z > top) top = z
+  })
+  page.style.zIndex = String(top + 1)
+}
 
+// ===== 通话：长按气泡 编辑 / 删除 / 重回 =====
+function getCallEntryParts(m) {
+  let scene = m.scene || ''
+  let speech = m.speech || ''
+  if (!scene && !speech && m.content) {
+    try {
+      const p = JSON.parse(m.content)
+      scene = p.scene || ''
+      speech = p.speech || ''
+    } catch (_) { speech = m.content }
+  }
+  return { scene, speech }
+}
+
+// 按气泡的显示顺序，对应回通话历史（第 0 条开场白不显示）
+function getCallBubbleRefs() {
+  const refs = []
+  _callHistory.forEach((entry, i) => {
+    if (entry.role === 'user') {
+      if (i > 0) refs.push({ entry, part: 'user' })
+      return
+    }
+    const { scene, speech } = getCallEntryParts(entry)
+    if (scene) refs.push({ entry, part: 'scene' })
+    if (speech) refs.push({ entry, part: 'speech' })
+  })
+  return refs
+}
+
+const CALL_BUBBLE_SELECTOR = '.call-msg-user, .call-msg-scene, .call-msg-assistant:not(.call-msg-typing)'
+
+function redrawCallBubbles(page) {
+  const box = page.querySelector('#call-conversation')
+  const scrollTop = box ? box.scrollTop : 0
+  page.querySelectorAll(CALL_BUBBLE_SELECTOR).forEach(el => el.remove())
+  getCallBubbleRefs().forEach(({ entry, part }) => {
+    if (part === 'user') appendCallUserBubble(page, entry.content || '')
+    else if (part === 'scene') updateCallScene(page, getCallEntryParts(entry).scene)
+    else updateCallSpeech(page, getCallEntryParts(entry).speech)
+  })
+  // 正在生成时，三点占位保持在最下面
+  const typing = page.querySelector('.call-msg-typing')
+  if (typing) typing.parentNode.appendChild(typing)
+  if (box) box.scrollTop = scrollTop
+}
+
+function afterCallHistoryChange(page) {
+  _callLastActivity = Date.now()
+  redrawCallBubbles(page)
+  saveCallDraft()
+}
+
+function bindCallBubbleActions(page) {
+  const container = page.querySelector('#call-messages')
+  if (!container) return
+  let timer = null
+  const cancel = () => clearTimeout(timer)
+  const open = target => {
+    const bubble = target.closest(CALL_BUBBLE_SELECTOR)
+    if (!bubble || target.closest('.call-msg-speak')) return
+    const index = Array.from(container.querySelectorAll(CALL_BUBBLE_SELECTOR)).indexOf(bubble)
+    const ref = getCallBubbleRefs()[index]
+    if (ref) showCallMsgMenu(page, bubble, ref)
+  }
+  container.addEventListener('contextmenu', e => { e.preventDefault(); cancel(); open(e.target) })
+  container.addEventListener('touchstart', e => {
+    cancel()
+    timer = setTimeout(() => open(e.target), 600)
+  }, { passive: true })
+  ;['touchend', 'touchcancel', 'touchmove'].forEach(n => container.addEventListener(n, cancel, { passive: true }))
+}
+
+function showCallMsgMenu(page, bubble, { entry, part }) {
+  document.getElementById('msg-menu')?.remove()
+  const canReroll = entry.role === 'assistant' && _callHistory[_callHistory.length - 1] === entry
+  const menu = document.createElement('div')
+  menu.id = 'msg-menu'
+  menu.className = 'msg-context-menu msg-action-menu'
+  menu.innerHTML = `
+    <button data-action="edit"><i class="fa fa-pencil"></i><span>编辑</span></button>
+    <button data-action="delete"><i class="fa fa-trash"></i><span>删除</span></button>
+    ${canReroll ? '<button data-action="reroll"><i class="fa fa-rotate-right"></i><span>重回</span></button>' : ''}
+  `
+  menu.style.zIndex = String((parseInt(page.style.zIndex, 10) || 450) + 1)
+  document.getElementById('app').appendChild(menu)
+  positionMsgMenu(menu, bubble.querySelector('.call-msg-text, .call-msg-scene-text') || bubble)
+  menu.querySelectorAll('button').forEach(btn => btn.addEventListener('click', () => {
+    menu.remove()
+    if (_callState === 'idle') return
+    if (_callAISending) { window.toast?.('对方正在回复，请稍等'); return }
+    const i = _callHistory.indexOf(entry)
+    if (i < 0) return
+    const action = btn.dataset.action
+    if (action === 'edit') showCallEditModal(page, entry, part)
+    if (action === 'delete') {
+      cancelCallTTSRetry()
+      stopCallAudio()
+      _callHistory.splice(i, 1)
+      afterCallHistoryChange(page)
+    }
+    if (action === 'reroll') rerollCallReply(page, entry)
+  }))
+  setTimeout(() => document.addEventListener('click', () => menu.remove(), { once: true }), 100)
+}
+
+async function rerollCallReply(page, entry) {
+  const i = _callHistory.indexOf(entry)
+  if (i < 0 || i !== _callHistory.length - 1) return
+  const session = _callSessionId
+  cancelCallTTSRetry()
+  stopCallAudio()
+  _callHistory.splice(i, 1)
+  redrawCallBubbles(page)
+  if (_callHistory[_callHistory.length - 1]?.role !== 'user') _callResumeNote = '（系统提示：请接着刚才的话往下说。）'
+  await sendCallAIRequest(page)
+  // 生成失败就把原来的回复放回去
+  if (session === _callSessionId && !_callHistory.slice(i).some(m => m.role === 'assistant')) {
+    _callHistory.splice(i, 0, entry)
+    afterCallHistoryChange(page)
+  }
+}
+
+function showCallEditModal(page, entry, part) {
+  const old = part === 'user' ? (entry.content || '') : getCallEntryParts(entry)[part]
+  const mask = document.createElement('div')
+  mask.style.cssText = `position:fixed;inset:0;background:rgba(0,0,0,0.4);display:flex;align-items:flex-start;justify-content:center;padding:18vh 24px 0;z-index:${(parseInt(page.style.zIndex, 10) || 450) + 2}`
+  mask.innerHTML = `
+    <div style="width:100%;max-width:340px;background:#fff;color:#222;border-radius:14px;padding:16px">
+      <textarea rows="6" style="width:100%;box-sizing:border-box;font-size:16px;line-height:1.5;padding:8px;border:1px solid #ddd;border-radius:8px;background:#fff;color:#222;user-select:text;-webkit-user-select:text"></textarea>
+      <div style="display:flex;justify-content:flex-end;gap:24px;margin-top:12px;font-size:15px">
+        <button type="button" data-cancel style="color:#888">取消</button>
+        <button type="button" data-save style="color:#07c160;font-weight:600">保存</button>
+      </div>
+    </div>`
+  const area = mask.querySelector('textarea')
+  area.value = old
+  page.appendChild(mask)
+  area.focus()
+  mask.querySelector('[data-cancel]').addEventListener('click', () => mask.remove())
+  mask.querySelector('[data-save]').addEventListener('click', () => {
+    const text = area.value.trim()
+    if (!text) { window.toast?.('内容不能为空，要去掉请用删除'); return }
+    if (_callState === 'idle' || !_callHistory.includes(entry)) { mask.remove(); return }
+    if (_callAISending) { window.toast?.('对方正在回复，请稍后再保存'); return }
+    if (part === 'user') {
+      entry.content = text
+    } else {
+      const parts = getCallEntryParts(entry)
+      parts[part] = text
+      entry.scene = parts.scene
+      entry.speech = parts.speech
+      entry.content = JSON.stringify(parts)
+    }
+    mask.remove()
+    afterCallHistoryChange(page)
+  })
+}
 function appendCallUserBubble(page, text) {
   const container = page.querySelector('#call-messages')
   if (!container) return
@@ -23143,6 +23313,7 @@ function minimizeCall() {
 
 function restoreCall() {
   if (!_callMinimized) return
+    raiseCallPage(document.getElementById('call-page'))
   _callMinimized = false
 
   const page = document.getElementById('call-page')
