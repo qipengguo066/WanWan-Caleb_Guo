@@ -22456,7 +22456,7 @@ async function rerollCallReply(page, entry) {
   }
 }
 
-function showCallEditModal(page, entry, part) {
+function showCallEditModal(page, entry, part, onSave) {
   const old = part === 'user' ? (entry.content || '') : getCallEntryParts(entry)[part]
   const mask = document.createElement('div')
   mask.style.cssText = `position:fixed;inset:0;background:rgba(0,0,0,0.4);display:flex;align-items:flex-start;justify-content:center;padding:18vh 24px 0;z-index:${(parseInt(page.style.zIndex, 10) || 450) + 2}`
@@ -22476,6 +22476,7 @@ function showCallEditModal(page, entry, part) {
   mask.querySelector('[data-save]').addEventListener('click', () => {
     const text = area.value.trim()
     if (!text) { window.toast?.('内容不能为空，要去掉请用删除'); return }
+        if (onSave) { mask.remove(); onSave(text); return }
     if (_callState === 'idle' || !_callHistory.includes(entry)) { mask.remove(); return }
     if (_callAISending) { window.toast?.('对方正在回复，请稍后再保存'); return }
     if (part === 'user') {
@@ -23681,6 +23682,99 @@ function buildCallRecordsPageHTML(charName, records) {
   `
 }
 
+// ===== 通话记录详情：长按气泡 编辑 / 删除 =====
+function bindCallDetailActions(page, record, charName, ownerUid) {
+  const list = page.querySelector('.call-detail-messages')
+  if (!list) return
+  list.style.userSelect = 'none'
+  list.style.webkitUserSelect = 'none'
+  list.style.webkitTouchCallout = 'none'
+
+  // 按气泡显示顺序对应回记录内容
+  const refs = []
+  ;(record.messages || []).forEach((entry, i) => {
+    if (entry.role === 'user') refs.push({ entry, part: 'user', locked: i === 0 })
+    else if (entry.role === 'assistant') {
+      const { scene, speech } = getCallEntryParts(entry)
+      if (scene) refs.push({ entry, part: 'scene' })
+      if (speech) refs.push({ entry, part: 'speech' })
+    }
+  })
+
+  // 保存后原地刷新：不播放滑入动画，停在原来的位置
+  const saveAndRefresh = async () => {
+    try {
+      await db.callRecords.update(record.id, { messages: record.messages })
+    } catch (e) {
+      console.error('修改通话记录失败', e)
+      window.toast?.('保存失败')
+      return
+    }
+    const pageTop = page.scrollTop
+    const listTop = list.scrollTop
+    stopSpeakOnce()
+    await openCallRecordDetail(record.id, charName, ownerUid)
+    const next = document.getElementById('call-record-detail-page')
+    if (!next) return
+    next.style.transform = 'translateY(0)'
+    next.scrollTop = pageTop
+    const nextList = next.querySelector('.call-detail-messages')
+    if (nextList) nextList.scrollTop = listTop
+  }
+
+  const open = target => {
+    const bubble = target.closest('.call-detail-msg')
+    if (!bubble || target.closest('.call-detail-speak')) return
+    const ref = refs[Array.from(list.querySelectorAll('.call-detail-msg')).indexOf(bubble)]
+    if (!ref || ref.locked) return
+    if (_callState !== 'idle' && _callResumeRecordId === record.id) {
+      window.toast?.('这通电话正在进行中，请在通话页面修改')
+      return
+    }
+    document.getElementById('msg-menu')?.remove()
+    const menu = document.createElement('div')
+    menu.id = 'msg-menu'
+    menu.className = 'msg-context-menu msg-action-menu'
+    menu.innerHTML = `
+      <button data-action="edit"><i class="fa fa-pencil"></i><span>编辑</span></button>
+      <button data-action="delete"><i class="fa fa-trash"></i><span>删除</span></button>
+    `
+    document.getElementById('app').appendChild(menu)
+    positionMsgMenu(menu, bubble.querySelector('.call-detail-text, .call-detail-scene-text') || bubble)
+    menu.querySelector('[data-action="edit"]').addEventListener('click', () => {
+      menu.remove()
+      const { entry, part } = ref
+      showCallEditModal(document.getElementById('app'), entry, part, text => {
+        if (part === 'user') {
+          entry.content = text
+        } else {
+          const parts = getCallEntryParts(entry)
+          parts[part] = text
+          entry.scene = parts.scene
+          entry.speech = parts.speech
+          entry.content = JSON.stringify(parts)
+        }
+        saveAndRefresh()
+      })
+    })
+    menu.querySelector('[data-action="delete"]').addEventListener('click', () => {
+      menu.remove()
+      if (!confirm('删除后无法恢复，确定删除吗？')) return
+      record.messages.splice(record.messages.indexOf(ref.entry), 1)
+      saveAndRefresh()
+    })
+    setTimeout(() => document.addEventListener('click', () => menu.remove(), { once: true }), 100)
+  }
+
+  let timer = null
+  const cancel = () => clearTimeout(timer)
+  list.addEventListener('contextmenu', e => { e.preventDefault(); cancel(); open(e.target) })
+  list.addEventListener('touchstart', e => {
+    cancel()
+    timer = setTimeout(() => open(e.target), 600)
+  }, { passive: true })
+  ;['touchend', 'touchcancel', 'touchmove'].forEach(n => list.addEventListener(n, cancel, { passive: true }))
+}
 async function openCallRecordDetail(recordId, charName, ownerUid) {
   const record = await db.callRecords.get(recordId)
   if (!record) return
@@ -23750,6 +23844,7 @@ async function openCallRecordDetail(recordId, charName, ownerUid) {
   `
 
   window.openPage(page)
+  bindCallDetailActions(page, record, charName, ownerUid)
   page.querySelector('#btn-call-detail-back').addEventListener('click', () => {
     stopSpeakOnce()
     window.closePage('call-record-detail-page')
