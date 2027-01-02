@@ -57,6 +57,7 @@
       var input = el.querySelector('.scp-bar textarea'), draft = input ? input.value : ''
       var body = cur.msgs.map(function (m, i) {
         var tools = i === editing ? '<button data-a="ok">保存</button><button data-a="del">删除</button>' : '<button data-a="edit">编辑</button>'
+        if (m.r === 'a' && i !== editing) tools = '<button data-a="good">' + (m.good ? '✓ 已满意' : '满意') + '</button>' + tools
         if (i === cur.msgs.length - 1 && m.r === 'a' && editing < 0) {
           if (m.alts && m.alts.length > 1) tools = '<button data-a="prev">‹</button>' + (m.i + 1) + '/' + m.alts.length + '<button data-a="next">›</button>' + tools
           tools = '<button data-a="redo">重写</button>' + tools
@@ -73,7 +74,10 @@
 
     function system(s, lore) {
       var c = who(s, 'a'), u = who(s, 'u')
-      var proseRule = window.ProseGuard ? '\n' + window.ProseGuard.styleRule({ prefix: '- ', unit: '一条回复', max: 1 }) : ''
+      var good = s.msgs.filter(function (m) { return m.good }).slice(-3).map(function (m, n) { return '【样本' + (n + 1) + '】\n' + m.t.slice(0, 800) })
+      var proseRule = '\n- 文风向上文靠：叙述人称、句子长短、对白比例、描写习惯都照上文来。\n- 像真人写的：对白口语自然，详略随情境走，不必每轮凑齐动作、心理、对白，结尾不拔高、不写金句。' +
+        (window.ProseGuard ? '\n' + window.ProseGuard.styleRule({ prefix: '- ', unit: '一条回复', max: 1 }) : '') +
+        (good.length ? '\n\n## 文风样本（对方认可的写法）\n只学语气、节奏和写法，不照搬里面的情节、动作和句子。样本与上文文风不一致时，以样本为准。\n' + good.join('\n\n') : '')
       return '这是一场对戏。你只扮演【' + c + '】，对方扮演【' + u + '】。故事发生在一条独立的时间线上，只以下面的设定、上文和本剧本的经过为准。\n\n## ' + c + '\n' +
         (s.charCustom ? s.charText : char.description || '') + '\n\n## ' + u + '\n' + (s.userCustom ? s.userText : user.description || '') +
         (lore ? '\n\n## 世界书\n' + lore : '') + '\n\n## 上文\n' + (s.pre || '（无）') +
@@ -94,9 +98,20 @@
         var lore = s.lore && window.getLorebookContext ? await window.getLorebookContext(char.id, timeline.slice(-6), { scene: 'offline' }) : ''
         var text = String(await window.callAI(timeline, { system: system(s, lore), temperature: await window.getAITemperaturePreset('offlineMode') }) || '').trim()
         if (!text) throw new Error('返回了空内容')
+        // 套话检测在本地做；命中才改写，最多多调用 1 次
+        if (window.ProseGuard) {
+          var used = false
+          try {
+            text = (await window.ProseGuard.polishText(text, { allow: 1, maxUnits: 6, callAI: function (a, b) {
+              if (used) return Promise.resolve('')
+              used = true
+              return window.callAI(a, b)
+            } })).text
+          } catch (e) { console.warn('[script] 润色失败', e) }
+        }
         if (redo) {
           var m = s.msgs[s.msgs.length - 1]
-          m.alts = (m.alts || [m.t]).concat(text); m.i = m.alts.length - 1; m.t = text
+          m.alts = (m.alts || [m.t]).concat(text); m.i = m.alts.length - 1; m.t = text; m.good = false
         } else s.msgs.push({ r: 'a', t: text })
         await save()
       } catch (e) {
@@ -151,8 +166,11 @@
       if (a === 'redo') return generate(true)
       var m = cur.msgs[i]
       if (a === 'edit') { editing = i; return showStage() }
+      if (a === 'good') m.good = !m.good
       if (a === 'ok') {
-        m.t = box.querySelector('textarea').value
+        var v = box.querySelector('textarea').value
+        if (m.r === 'a' && v !== m.t) m.good = true
+        m.t = v
         if (m.alts) m.alts[m.i] = m.t
       }
       if (a === 'del') {
@@ -161,7 +179,7 @@
       }
       if (a === 'prev' || a === 'next') {
         m.i = (m.i + (a === 'next' ? 1 : m.alts.length - 1)) % m.alts.length
-        m.t = m.alts[m.i]
+        m.t = m.alts[m.i]; m.good = false
       }
       editing = -1
       await save()
